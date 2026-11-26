@@ -6,15 +6,4 @@ This product is licensed under the Apache License, Version 2.0.
 See the LICENSE file distributed with this work for the full license text.
 
 This product includes software developed by PYLinTech for the Xiaoyu Course
-Schedule service.
-
-This product is designed to run on Tencent EdgeOne Pages Go Cloud Functions.
-Go Cloud Functions provide the Go runtime used to execute this project's
-server-side API code.
-
-No third-party runtime package is bundled by this repository at this time.
-The copyright and license terms of the hosting platform and runtime remain
-with their respective owners.
-
-This NOTICE file is informational and does not modify the license terms of
-this product or any external platform component.
+Schedule service, built for Tencent Cloud EdgeOne Go Cloud Functions.

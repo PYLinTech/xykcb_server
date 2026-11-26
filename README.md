@@ -1,176 +1,92 @@
-# xykcb_server
+# xykcb-server
 
-小雨课程表服务端的腾讯云 EdgeOne Makers Go Cloud Functions 版本，采用官方推荐的 **Handler 模式**，用于向客户端提供学校列表、功能入口、课程、成绩和培养方案等接口。
+小雨课程表后端服务，基于**腾讯云 EdgeOne Pages Go Cloud Functions**（`cloud-functions/` Handler 模式）全新重写，提供标准 RESTful JSON API（`/api/v1/...`）与无状态加密会话认证。
 
-## 功能
-
-- 查询支持学校
-- 查询学校功能入口
-- 获取课程 TSV 数据
-- 获取成绩
-- 获取培养方案
-- 南华大学验证码算法识别支持
-- `hnit_b` 内网场景固定返回不支持码
-
-## 项目结构
+## 架构与目录结构
 
 ```text
 xykcb_server/
-├── edgeone.json
-├── 404.html
-├── README.md
-├── LICENSE
-├── NOTICE
-├── GitRules.md
+├── edgeone.json                        # EdgeOne Go Cloud Functions 配置
+├── public/
+│   └── 404.html                        # 静态 404 页面
+├── .env.example                        # 环境变量说明（XYKCB_SESSION_SECRET）
 └── cloud-functions/
     ├── go.mod
-    └── [[default]].go
+    ├── go.sum
+    ├── index.go                        # EdgeOne Go Handler 根入口（/）
+    ├── handler_test.go                 # 全链路路由、认证与多校适配集成测试
+    ├── health/index.go                 # GET /health
+    ├── api/v1/                         # 文件路由入口（每条 v1 接口对应独立 index.go）
+    │   ├── health/index.go
+    │   ├── schools/index.go
+    │   ├── auth/captcha/index.go
+    │   ├── auth/login/index.go
+    │   ├── me/index.go
+    │   ├── terms/index.go
+    │   ├── schedule/index.go
+    │   ├── grades/index.go
+    │   ├── social-grades/index.go
+    │   ├── exams/index.go
+    │   ├── training-plan/index.go
+    │   ├── teaching-progress/index.go
+    │   ├── academic-warnings/index.go
+    │   ├── textbooks/index.go
+    │   └── classrooms/
+    │       ├── meta/index.go
+    │       └── idle/index.go
+    └── internal/
+        ├── api/                        # v1 路由、CORS/Recovery 中间件、统一错误响应
+        ├── auth/                       # AES-256-GCM 无状态 Session Token 与验证码 Challenge Token
+        ├── config/                     # 学校注册表、能力声明与默认作息时间配置
+        ├── httpclient/                 # 标准 TLS + CookieJar + 超时与响应大小保护的上游客户端
+        ├── model/                      # 规范化 JSON 请求/响应结构体与域错误定义
+        ├── parser/                     # 周次/节次解析、SHA-256 课程 ID 与 golang.org/x/net/html DOM 工具
+        └── providers/
+            ├── provider.go             # 统一 SchoolProvider 接口与驱动分发器
+            ├── qznjwhd/                # 强智移动端 JSON API 协议驱动（湖南工学院）
+            └── qzjsxsd/                # 强智 PC 端 JSP/HTML 协议驱动（衡阳师范学院、南华大学）
 ```
 
-## EdgeOne Go 约定
+## 环境变量
 
-- `cloud-functions/[[default]].go` 使用 EdgeOne 多级动态路由写法，承接根路径下的旧版 API，例如 `/get-support-school`、`/get-course-data`。
-- Go 文件使用 `package handler`，并导出 `Handler(w http.ResponseWriter, r *http.Request)`，签名符合 `http.HandlerFunc`。
-- `go.mod` 放在 `cloud-functions/` 目录内。
-- `edgeone.json` 使用 `cloudFunctions.go.maxDuration` 设置 Go 函数最大运行时长。
-- 404 页面通过 `edgeone.json` include 保留根目录 `404.html`，Go 函数未定义路径跳转到这份静态页面。
-- 南华大学验证码由 Go 代码运行时二值化、分割并识别，不依赖外部模板文件。
+| 变量名 | 必填 | 说明 |
+|---|---|---|
+| `XYKCB_SESSION_SECRET` | 生产环境必填 | 用于 AES-256-GCM 加密/校验无状态 `sessionToken` 与 `challengeToken`。未设置时仅在单进程内生成临时随机密钥，无法跨多实例冷启动解密。 |
 
-## API 协议
+## API v1 协议规范
 
-所有业务接口均使用 `GET` 请求。默认返回 `application/json; charset=utf-8`，未定义路径跳转到 `/404.html`。
+所有接口返回统一 JSON 信封：`{"code":"OK","data":...}` 或 `{"code":"<ERR_CODE>","message":"...","data":...}`，并附带 `Cache-Control: no-store` 与 CORS 响应头。
 
-| 路径 | 说明 |
-|------|------|
-| `/get-support-school` | 获取支持学校列表 |
-| `/get-support-function?school=<school>` | 获取指定学校支持的功能 |
-| `/get-course-data?school=<school>&account=<account>&password=<password>&semester=<semester>` | 获取课程 TSV 数据 |
-| `/get-course-grades?school=<school>&account=<account>&password=<password>&semester=<semester>` | 获取成绩 |
-| `/get-guidance-teaching?school=<school>&account=<account>&password=<password>` | 获取培养方案 |
+| 方法与路径 | 鉴权 | 说明 |
+|---|---|---|
+| `GET /health`（或 `/api/v1/health`） | 无 | 服务健康检查 |
+| `GET /api/v1/schools` | 无 | 获取支持学校列表、登录方式（是否需验证码）与能力 `capabilities` |
+| `GET /api/v1/auth/captcha?school=<id>` | 无 | 获取图形验证码及绑定的 `challengeToken`（用于需验证码学校） |
+| `POST /api/v1/auth/login` | 无 | 登录换取加密 `sessionToken`（Token 不包含用户明文密码）；缺验证码时返回 `428 CAPTCHA_REQUIRED` 并附带新验证码 |
+| `GET /api/v1/me` | Bearer Token | 获取学生基本信息（支持 `profile` 能力的学校） |
+| `GET /api/v1/terms` | Bearer Token | 获取可选学期列表及当前学期 `currentTermId` |
+| `GET /api/v1/schedule?termId=&scope=term\|all` | Bearer Token | 获取课表、`unscheduledCourses` 与学期元数据；默认仅拉取当前或指定学期（`scope=term`），可选全量拉取 |
+| `GET /api/v1/grades?termId=&mode=all\|best` | Bearer Token | 获取成绩单、平均学分绩点与已修总学分/总绩点（支持 `grades` 能力的学校） |
+| `GET /api/v1/social-grades?q=` | Bearer Token | 获取社会/等级考试成绩，如 CET-4/6（支持 `social_grades` 能力的学校） |
+| `GET /api/v1/exams?termId=&q=` | Bearer Token | 获取考试安排（支持 `exams` 能力的学校） |
+| `GET /api/v1/training-plan?source=guidance\|execution&nature=&attr=&q=` | Bearer Token | 获取培养方案明细（`guidance`）或执行计划（`execution`） |
+| `GET /api/v1/teaching-progress?termId=` | Bearer Token | 获取教学周进度安排（支持 `teaching_progress` 能力的学校） |
+| `GET /api/v1/academic-warnings` | Bearer Token | 获取学籍/学业预警记录（支持 `academic_warnings` 能力的学校） |
+| `GET /api/v1/textbooks?termId=&q=&course=` | Bearer Token | 获取学期教材列表（支持 `textbooks` 能力的学校） |
+| `GET /api/v1/classrooms/meta?campusId=&termId=` | Bearer Token | 获取空闲教室查询所需校区、教学楼、教室类型与日期范围（默认当前学期） |
+| `GET /api/v1/classrooms/idle?date=&startNode=&endNode=&campusId=&buildingId=&roomType=` | Bearer Token | 查询指定日期与节次的空闲教室 |
 
-账号密码参数兼容两种写法：
+### 支持学校与前端协议对照
 
-| 新参数 | 兼容旧参数 | 说明 |
-|--------|------------|------|
-| `account` | `student_ID` | 学号/账号 |
-| `password` | `student_password` | 密码 |
+| 学校 ID | 学校 | 协议驱动 | 前端抓包核实情况 |
+|---|---|---|---|
+| `hnit` | 湖南工学院 | `qznjwhd` | 依据 `https://jw.hnit.edu.cn/dist/#/` 公开 SPA 代码完整核实：`serverconfig.json`（`/njwhd`）、`POST /login`（AES-128-ECB + 双重 Base64）、`token` 请求头、`/getXnxqList`、`/currentTerm`、`/Get_sjkbms`、`/student/curriculum`（含 `jcdatalist`）、`/semesterList`、`/student/termGPA`、`/student/examinationArrangement`、`/student/guidanceTeaching`、`/student/my`。 |
+| `hynu` | 衡阳师范学院 | `qzjsxsd` | 已完成真实账号全模块联调验收：`POST /Logon.do?method=logon&flag=sess` + `scode#sxh` 交错编码提交 `POST /Logon.do?method=logon`；`/jsxsd/grxx/xsxx`（个人资料）、`/jsxsd/framework/main_index_loadkb.jsp`（当前周次）、`/jsxsd/xskb/xskb_list.do`（1-12 节次、跨行课程名拼接与 `备注:`/`dataTables` 未排课课程）+ `/jsxsd/jxzl/jxzl_query`（校历与入学年份限定 `scope=all`）、`/jsxsd/kscj/cjcx_query` + `cjcx_list`（成绩与绩点统计）、`/jsxsd/kscj/djkscj_list`（11 列等级考试自适应解析）、`/jsxsd/xsks/xsksap_query` + `xsksap_list`（考试安排含 `考场` 字段兼容）、`/jsxsd/pyfa/topyfamx` + `pyfa_query`（培养方案动态学时构成与执行计划）、`/jsxsd/pyfa/pyfajc_query`（教学进度）、`/jsxsd/xsxj/xsyjxx.do`（学业预警）、`/jsxsd/nxsjc/xsjczm` + `xsjcqr`（教材明细聚合）、`/jsxsd/kbcx/kbxx_classroom` + `getJxlByAjax` + `kbxx_classroom_ifr`（`#timetable` 校区/教学楼与空闲教室网格）。 |
+| `usc` | 南华大学 | `qzjsxsd` | 已完成真实账号全模块联调验收：`GET /verifycode.servlet` 图形验证码 + 明文表单提交 `POST /Logon.do?method=logon`（双路径 `JSESSIONID` 与 `SERVERID` 会话维持）；`/jsxsd/grxx/xsxx`（个人资料）、`/jsxsd/framework/main_index_loadkb.jsp`（当前周次）、`/jsxsd/xskb/xskb_list.do`（日历周日首列、大节合并与 `备注` 未排课解析）+ `/jsxsd/jxzl/jxzl_query`（校历与入学年份限定 `scope=all`）、`/jsxsd/kscj/cjcx_query` + `cjcx_list`（成绩与绩点统计）、`/jsxsd/kscj/djkscj_list`（考级成绩）、`/jsxsd/xsks/xsksap_query` + `xsksap_list`（考试安排）、`/jsxsd/pyfa/topyfamx` + `pyfa_query`（培养方案含学时构成与执行计划）、`/jsxsd/pyfa/pyfajc_query`（教学进度）、`/jsxsd/xsxj/xsyjxx.do`（学业预警）、`/jsxsd/nxsjcByNhdx/xsjczm` + `xsjcqr`（教材明细聚合）、`/jsxsd/kbcx/kbxx_classroom` + `getJxlByAjax` + `kbxx_classroom_ifr`（校区、教学楼与空闲教室网格）。 |
 
-## 支持学校
+## 本地运行测试
 
-| 学校代码 | 学校 | 说明 |
-|----------|------|------|
-| `hnit_a` | 湖南工学院 | 外网教务入口 |
-| `hnit_b` | 湖南工学院 | 内网教务入口，服务器不支持，固定返回 `002` |
-| `hynu` | 衡阳师范学院 | 外网教务入口 |
-| `usc` | 南华大学 | 外网教务入口，包含验证码识别模板 |
-
-## 通用响应格式
-
-成功：
-
-```json
-{
-  "success": true,
-  "data": {}
-}
-```
-
-失败：
-
-```json
-{
-  "success": false,
-  "desc_key": "001"
-}
-```
-
-不同接口的 `data` 结构会根据客户端协议返回。课程接口通常返回课程 TSV 文本或经过封装后的课程数据；成绩和培养方案接口按学校教务系统解析结果返回。
-
-## 错误码
-
-| desc_key | 说明 |
-|----------|------|
-| `001` | 请求参数或请求方法错误 |
-| `002` | 学校或功能不支持 |
-| `003` | 账号或密码错误 |
-| `004` | 教务系统异常、验证码失败、网络错误或服务端处理失败 |
-
-说明：`hnit_b` 属于服务器无法访问内网教务的固定场景，课程、成绩和培养方案接口均返回 `002`。
-
-
-## EdgeOne 配置
-
-`edgeone.json`：
-
-```json
-{
-  "name": "xykcb-server",
-  "cloudFunctions": {
-    "nodejs": {
-      "includeFiles": [
-        "404.html"
-      ]
-    },
-    "go": {
-      "maxDuration": 120,
-      "includeFiles": [
-        "404.html"
-      ]
-    }
-  }
-}
-```
-
-## 部署
-
-推荐使用 EdgeOne Makers 项目直接构建部署。
-
-本地调试：
-
-```bash
-edgeone makers dev
-```
-
-部署流程：
-
-1. 将项目上传或推送到 EdgeOne Makers 项目。
-2. 保持 `cloud-functions/` 位于项目根目录。
-3. 确认 `edgeone.json` 位于项目根目录。
-4. 触发 EdgeOne Makers 构建部署。
-
-## 本地检查
-
-`[[default]].go` 是 EdgeOne 的动态路由文件名，原生 `go test ./...` 会认为文件名非法；如需做纯 Go 语法检查，可临时复制为普通文件名再执行：
-
-```bash
+```sh
 cd cloud-functions
-cp '[[default]].go' main.go
-go test ./...
-rm main.go
+go test -v ./...
 ```
-
-## 数据与安全
-
-- 本项目仅作为客户端和学校教务系统之间的协议适配服务。
-- 项目不会主动持久化账号、密码、课表、成绩或培养方案数据。
-- 账号密码仅用于本次请求中的教务系统登录流程。
-- 建议生产环境使用 HTTPS 域名访问。
-- 不建议在日志、截图或公开 Issue 中暴露账号、密码、Cookie、验证码、Token 等敏感信息。
-
-## License
-
-本项目基于 Apache License 2.0 发布。完整协议见 `LICENSE`。
-
-## NOTICE
-
-项目版权、运行平台和声明信息见 `NOTICE`。
-
-## 第三方平台与商标声明
-
-Tencent EdgeOne、EdgeOne Pages、EdgeOne Makers 等名称、商标和服务归其各自权利人所有。本项目仅适配其 Go Cloud Functions 运行环境，不代表与平台方存在官方合作、背书或从属关系。
-
-各学校名称、教务系统名称及相关标识归其各自权利人所有。本项目仅用于课程表客户端的个人数据查询适配，不代表与相关学校存在官方合作、背书或从属关系。
-
-## 免责声明
-
-本项目仅用于学习、研究和个人课程表数据同步。使用者应遵守学校教务系统、网络服务和相关法律法规要求。因账号使用、网络请求、数据同步、接口变更或部署配置产生的后果，由使用者自行承担。

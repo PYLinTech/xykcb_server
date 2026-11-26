@@ -1,0 +1,476 @@
+package httpclient
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/cookiejar"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"xykcb-server/internal/auth"
+	"xykcb-server/internal/model"
+)
+
+const (
+	defaultTimeout = 25 * time.Second
+	maxBodyBytes   = 8 * 1024 * 1024
+	maxRedirects   = 6
+	retryBackoff   = 150 * time.Millisecond
+	userAgent      = "Mozilla/5.0 (compatible; xykcb-server/1.0)"
+)
+
+var sharedTransport = &http.Transport{
+	Proxy:                 http.ProxyFromEnvironment,
+	DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+	MaxIdleConns:          64,
+	MaxIdleConnsPerHost:   16,
+	IdleConnTimeout:       60 * time.Second,
+	TLSHandshakeTimeout:   10 * time.Second,
+	ResponseHeaderTimeout: 20 * time.Second,
+	ExpectContinueTimeout: 1 * time.Second,
+}
+
+// Response wraps an upstream HTTP response.
+type Response struct {
+	Status      int
+	URL         string
+	ContentType string
+	Bytes       []byte
+}
+
+// Text returns the response body decoded as UTF-8 text.
+func (r Response) Text() string {
+	return string(r.Bytes)
+}
+
+// Client is a safe, bounded HTTP client scoped to a single upstream school origin.
+type Client struct {
+	baseURL *url.URL
+	jar     http.CookieJar
+	http    *http.Client
+
+	mu      sync.Mutex
+	cookies []trackedCookie
+}
+
+type trackedCookie struct {
+	cookie    auth.SerializedCookie
+	expiresAt time.Time
+	hasExpiry bool
+}
+
+// New creates a single-session Client rooted at baseURL using standard DNS and TLS verification.
+func New(baseURL string) (*Client, error) {
+	parsed, err := url.Parse(strings.TrimRight(strings.TrimSpace(baseURL), "/"))
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return nil, model.NewAPIError(http.StatusInternalServerError, "INTERNAL_ERROR", "Invalid upstream base URL", err)
+	}
+	jar, _ := cookiejar.New(nil)
+	return &Client{
+		baseURL: parsed,
+		jar:     jar,
+		http: &http.Client{
+			Timeout:   defaultTimeout,
+			Jar:       jar,
+			Transport: sharedTransport,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+	}, nil
+}
+
+// ExportCookies returns all active cookies recorded across root and context paths (e.g. "/" and "/jsxsd").
+func (c *Client) ExportCookies() []auth.SerializedCookie {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	now := time.Now()
+	if len(c.cookies) > 0 {
+		out := make([]auth.SerializedCookie, 0, len(c.cookies))
+		for _, tc := range c.cookies {
+			if tc.hasExpiry && !tc.expiresAt.After(now) {
+				continue
+			}
+			out = append(out, tc.cookie)
+		}
+		return out
+	}
+
+	// Fallback if cookies were inserted directly into the underlying jar.
+	cookies := c.jar.Cookies(c.baseURL)
+	out := make([]auth.SerializedCookie, 0, len(cookies))
+	for _, ck := range cookies {
+		out = append(out, auth.SerializedCookie{
+			Name:   ck.Name,
+			Value:  ck.Value,
+			Domain: ck.Domain,
+			Path:   ck.Path,
+			Secure: ck.Secure,
+		})
+	}
+	return out
+}
+
+// ImportCookies restores previously serialized cookies onto their exact origin/subpath scopes.
+func (c *Client) ImportCookies(cookies []auth.SerializedCookie) {
+	if len(cookies) == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	for _, ck := range cookies {
+		path := ck.Path
+		if path == "" {
+			path = "/"
+		}
+		norm := ck
+		norm.Path = path
+		c.upsertTrackedLocked(trackedCookie{cookie: norm})
+
+		target := *c.baseURL
+		if strings.HasPrefix(path, "/") {
+			target.Path = path
+		} else {
+			target.Path = "/"
+		}
+		c.jar.SetCookies(&target, []*http.Cookie{{
+			Name:   norm.Name,
+			Value:  norm.Value,
+			Domain: norm.Domain,
+			Path:   path,
+			Secure: norm.Secure,
+		}})
+	}
+}
+
+func (c *Client) recordResponseCookies(reqURL *url.URL, respCookies []*http.Cookie) {
+	if reqURL == nil || len(respCookies) == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	now := time.Now()
+	defaultPath := defaultCookiePath(reqURL.Path)
+	for _, ck := range respCookies {
+		if ck == nil || ck.Name == "" {
+			continue
+		}
+		path := ck.Path
+		if !strings.HasPrefix(path, "/") {
+			path = defaultPath
+		}
+		domain := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(ck.Domain), "."))
+		if domain != "" && !hostMatchesDomain(strings.ToLower(reqURL.Hostname()), domain) {
+			continue
+		}
+
+		sc := auth.SerializedCookie{
+			Name:   ck.Name,
+			Value:  ck.Value,
+			Domain: domain,
+			Path:   path,
+			Secure: ck.Secure,
+		}
+		var expiresAt time.Time
+		hasExpiry := false
+		deleted := false
+		if ck.MaxAge < 0 {
+			deleted = true
+		} else if ck.MaxAge > 0 {
+			expiresAt = now.Add(time.Duration(ck.MaxAge) * time.Second)
+			hasExpiry = true
+		} else if !ck.Expires.IsZero() {
+			if !ck.Expires.After(now) {
+				deleted = true
+			} else {
+				expiresAt = ck.Expires
+				hasExpiry = true
+			}
+		}
+
+		if deleted {
+			c.deleteTrackedLocked(sc)
+		} else {
+			c.upsertTrackedLocked(trackedCookie{
+				cookie:    sc,
+				expiresAt: expiresAt,
+				hasExpiry: hasExpiry,
+			})
+		}
+	}
+}
+
+func (c *Client) upsertTrackedLocked(item trackedCookie) {
+	for i := range c.cookies {
+		if sameCookieKey(c.cookies[i].cookie, item.cookie) {
+			c.cookies[i] = item
+			return
+		}
+	}
+	c.cookies = append(c.cookies, item)
+}
+
+func (c *Client) deleteTrackedLocked(target auth.SerializedCookie) {
+	filtered := c.cookies[:0]
+	for _, tc := range c.cookies {
+		if sameCookieKey(tc.cookie, target) {
+			continue
+		}
+		filtered = append(filtered, tc)
+	}
+	c.cookies = filtered
+}
+
+func sameCookieKey(a, b auth.SerializedCookie) bool {
+	return a.Name == b.Name &&
+		strings.EqualFold(a.Domain, b.Domain) &&
+		normalizePath(a.Path) == normalizePath(b.Path)
+}
+
+func normalizePath(p string) string {
+	if p == "" {
+		return "/"
+	}
+	return p
+}
+
+func defaultCookiePath(reqPath string) string {
+	if !strings.HasPrefix(reqPath, "/") || reqPath == "/" {
+		return "/"
+	}
+	idx := strings.LastIndex(reqPath, "/")
+	if idx <= 0 {
+		return "/"
+	}
+	return reqPath[:idx]
+}
+
+func hostMatchesDomain(host, domain string) bool {
+	return host == domain || strings.HasSuffix(host, "."+domain)
+}
+
+// Get performs an HTTP GET request against path relative to baseURL.
+func (c *Client) Get(ctx context.Context, path string, headers map[string]string) (Response, error) {
+	return c.Do(ctx, http.MethodGet, path, nil, "", headers)
+}
+
+// PostForm performs an HTTP POST request with URL-encoded form parameters.
+func (c *Client) PostForm(ctx context.Context, path string, fields url.Values, headers map[string]string) (Response, error) {
+	var body []byte
+	if fields != nil {
+		body = []byte(fields.Encode())
+	}
+	return c.Do(ctx, http.MethodPost, path, body, "application/x-www-form-urlencoded;charset=UTF-8", headers)
+}
+
+// PostEmpty performs an HTTP POST request with no body (parameters typically in query string).
+func (c *Client) PostEmpty(ctx context.Context, path string, headers map[string]string) (Response, error) {
+	return c.Do(ctx, http.MethodPost, path, nil, "application/x-www-form-urlencoded;charset=UTF-8", headers)
+}
+
+// Do executes an HTTP request with bounded redirects, size caps, and error classification.
+func (c *Client) Do(ctx context.Context, method, path string, body []byte, contentType string, headers map[string]string) (Response, error) {
+	targetURL, err := c.resolve(path)
+	if err != nil {
+		return Response{}, model.NewAPIError(http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to resolve upstream path", err)
+	}
+
+	maxTries := 1
+	if strings.EqualFold(method, http.MethodGet) || strings.EqualFold(method, http.MethodHead) {
+		maxTries = 2
+	}
+
+	var lastErr error
+	for attempt := 0; attempt < maxTries; attempt++ {
+		if attempt > 0 {
+			timer := time.NewTimer(retryBackoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return Response{}, classifyNetError(ctx.Err())
+			case <-timer.C:
+			}
+		}
+		res, retryable, err := c.doOnce(ctx, method, targetURL, body, contentType, headers)
+		if err == nil {
+			return res, nil
+		}
+		lastErr = err
+		if !retryable || ctx.Err() != nil {
+			break
+		}
+	}
+	return Response{}, lastErr
+}
+
+func (c *Client) doOnce(ctx context.Context, method, startURL string, body []byte, contentType string, headers map[string]string) (Response, bool, error) {
+	currentURL := startURL
+	currentMethod := strings.ToUpper(strings.TrimSpace(method))
+	currentBody := append([]byte(nil), body...)
+	currentCT := contentType
+	referer := c.baseURL.String() + "/"
+
+	for hops := 0; hops < maxRedirects; hops++ {
+		var bodyReader io.Reader
+		if currentMethod != http.MethodGet && currentMethod != http.MethodHead {
+			bodyReader = bytes.NewReader(currentBody)
+		}
+		req, err := http.NewRequestWithContext(ctx, currentMethod, currentURL, bodyReader)
+		if err != nil {
+			return Response{}, false, model.NewAPIError(http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to construct upstream request", err)
+		}
+		req.Header.Set("User-Agent", userAgent)
+		req.Header.Set("Referer", referer)
+		if currentMethod != http.MethodGet && currentMethod != http.MethodHead && currentCT != "" {
+			req.Header.Set("Content-Type", currentCT)
+		}
+		for k, v := range headers {
+			if !strings.EqualFold(req.URL.Host, c.baseURL.Host) && isSensitiveHeader(k) {
+				continue
+			}
+			if strings.EqualFold(k, "Cookie") {
+				continue
+			}
+			req.Header.Set(k, v)
+		}
+
+		resp, err := c.http.Do(req)
+		if err != nil {
+			return Response{}, !errors.Is(err, context.Canceled), classifyNetError(err)
+		}
+
+		c.recordResponseCookies(resp.Request.URL, resp.Cookies())
+
+		if isRedirect(resp.StatusCode) {
+			loc := resp.Header.Get("Location")
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			if loc == "" {
+				return Response{}, false, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Upstream returned empty redirect location", nil)
+			}
+			nextRef, err := url.Parse(loc)
+			if err != nil {
+				return Response{}, false, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Upstream returned invalid redirect location", err)
+			}
+			nextURL := resp.Request.URL.ResolveReference(nextRef)
+			if (nextURL.Scheme != "http" && nextURL.Scheme != "https") || nextURL.User != nil {
+				return Response{}, false, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Upstream redirected to unsupported URL", nil)
+			}
+			if !strings.EqualFold(nextURL.Hostname(), c.baseURL.Hostname()) {
+				return Response{}, false, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Upstream redirected to a disallowed external host", nil)
+			}
+			referer = resp.Request.URL.Scheme + "://" + resp.Request.URL.Host + "/"
+			currentURL = nextURL.String()
+			switch resp.StatusCode {
+			case http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+				// Preserve method, body, and Content-Type.
+			case http.StatusSeeOther:
+				if currentMethod != http.MethodHead {
+					currentMethod = http.MethodGet
+					currentBody = nil
+					currentCT = ""
+				}
+			default: // 301, 302
+				if currentMethod == http.MethodPost {
+					currentMethod = http.MethodGet
+					currentBody = nil
+					currentCT = ""
+				}
+			}
+			continue
+		}
+
+		if resp.ContentLength > maxBodyBytes {
+			_ = resp.Body.Close()
+			return Response{}, false, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Upstream response exceeded 8 MiB limit", nil)
+		}
+		if resp.StatusCode == http.StatusTooManyRequests {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			return Response{}, false, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Upstream rate-limited the request", nil)
+		}
+		if resp.StatusCode >= 500 {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			retryable := resp.StatusCode == http.StatusBadGateway ||
+				resp.StatusCode == http.StatusServiceUnavailable ||
+				resp.StatusCode == http.StatusGatewayTimeout
+			return Response{}, retryable, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Upstream server returned 5xx error", nil)
+		}
+
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes+1))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return Response{}, !errors.Is(readErr, context.Canceled), classifyNetError(readErr)
+		}
+		if len(raw) > maxBodyBytes {
+			return Response{}, false, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Upstream response exceeded 8 MiB limit", nil)
+		}
+		return Response{
+			Status:      resp.StatusCode,
+			URL:         resp.Request.URL.String(),
+			ContentType: resp.Header.Get("Content-Type"),
+			Bytes:       raw,
+		}, false, nil
+	}
+
+	return Response{}, false, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Upstream exceeded maximum redirect hops", nil)
+}
+
+func isSensitiveHeader(k string) bool {
+	return strings.EqualFold(k, "Authorization") || strings.EqualFold(k, "token") || strings.EqualFold(k, "Cookie")
+}
+
+func (c *Client) resolve(path string) (string, error) {
+	if strings.HasPrefix(path, "http://") || strings.HasPrefix(path, "https://") {
+		u, err := url.Parse(path)
+		if err != nil {
+			return "", err
+		}
+		if !strings.EqualFold(u.Hostname(), c.baseURL.Hostname()) {
+			return "", errors.New("disallowed cross-origin request URL")
+		}
+		return u.String(), nil
+	}
+	ref, err := url.Parse(path)
+	if err != nil {
+		return "", err
+	}
+	base := *c.baseURL
+	if strings.HasPrefix(path, "/") {
+		// Preserve base URL path prefixes such as /njwhd when joining /login.
+		base.Path = strings.TrimRight(base.Path, "/") + ref.Path
+		base.RawQuery = ref.RawQuery
+		base.Fragment = ref.Fragment
+		return base.String(), nil
+	}
+	return c.baseURL.ResolveReference(ref).String(), nil
+}
+
+func isRedirect(status int) bool {
+	return status == http.StatusMovedPermanently ||
+		status == http.StatusFound ||
+		status == http.StatusSeeOther ||
+		status == http.StatusTemporaryRedirect ||
+		status == http.StatusPermanentRedirect
+}
+
+func classifyNetError(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return model.NewAPIError(http.StatusGatewayTimeout, "UPSTREAM_TIMEOUT", "Upstream request timed out", err)
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return model.NewAPIError(http.StatusGatewayTimeout, "UPSTREAM_TIMEOUT", "Upstream request timed out", err)
+	}
+	return model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Upstream network request failed", err)
+}

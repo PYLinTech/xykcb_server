@@ -1,1 +1,10 @@
+.edgeone/
+.env
+.env.*
+!.env.example
 .DS_Store
+coverage.out
+*.test
+*.exe
+bin/
+dist/

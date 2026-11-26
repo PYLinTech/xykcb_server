@@ -1,17 +1,9 @@
 {
   "name": "xykcb-server",
-  "nodeVersion": "22.11.0",
+  "outputDirectory": "public",
   "cloudFunctions": {
-    "nodejs": {
-      "includeFiles": [
-        "404.html"
-      ]
-    },
     "go": {
-      "maxDuration": 120,
-      "includeFiles": [
-        "404.html"
-      ]
+      "maxDuration": 120
     }
   }
 }
