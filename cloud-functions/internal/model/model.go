@@ -35,12 +35,21 @@ type CaptchaInput struct {
 	Code  string `json:"code"`
 }
 
+// AuthPublicKeyResponse describes the server's RSA-OAEP-256 public key for credential encryption.
+type AuthPublicKeyResponse struct {
+	KeyID     string `json:"keyId"`
+	Algorithm string `json:"algorithm"`
+	PublicKey string `json:"publicKey"`
+}
+
 // LoginRequest is the JSON payload for POST /api/v1/auth/login.
 type LoginRequest struct {
-	School   string        `json:"school"`
-	Account  string        `json:"account"`
-	Password string        `json:"password"`
-	Captcha  *CaptchaInput `json:"captcha,omitempty"`
+	EncryptedCredential string        `json:"encryptedCredential"`
+	Captcha             *CaptchaInput `json:"captcha,omitempty"`
+	School              string        `json:"-"`
+	Account             string        `json:"-"`
+	Password            string        `json:"-"`
+	SkipProfile         bool          `json:"-"`
 }
 
 // LoginResponse returns an encrypted stateless session token and optional user profile.
@@ -61,7 +70,6 @@ type UserProfile struct {
 	Academy   string `json:"academy,omitempty"`
 	Major     string `json:"major,omitempty"`
 	ClassName string `json:"className,omitempty"`
-	Grade     string `json:"grade,omitempty"`
 	BirthDate string `json:"birthDate,omitempty"`
 }
 
@@ -155,7 +163,6 @@ type GradesResponse struct {
 	Mode             string      `json:"mode"`
 	StudentID        string      `json:"studentId"`
 	Name             string      `json:"name"`
-	Grade            string      `json:"grade,omitempty"`
 	AvgGPA           string      `json:"avgGpa"`
 	AvgScore         string      `json:"avgScore,omitempty"`
 	TotalCredits     string      `json:"totalCredits,omitempty"`
@@ -221,6 +228,7 @@ type TrainingPlanItem struct {
 // TrainingPlanResponse wraps the student's training or execution plan course entries.
 type TrainingPlanResponse struct {
 	Source string             `json:"source"`
+	TermID string             `json:"termId,omitempty"`
 	Items  []TrainingPlanItem `json:"items"`
 }
 
@@ -279,11 +287,11 @@ type NamedOption struct {
 // ClassroomMetaResponse provides campuses, buildings, room types, and date bounds for idle room lookup.
 type ClassroomMetaResponse struct {
 	TermID    string        `json:"termId,omitempty"`
+	CampusID  string        `json:"campusId,omitempty"`
 	StartDate string        `json:"startDate,omitempty"`
 	EndDate   string        `json:"endDate,omitempty"`
 	Campuses  []NamedOption `json:"campuses"`
 	Buildings []NamedOption `json:"buildings"`
-	RoomTypes []NamedOption `json:"roomTypes"`
 	TimeSlots []TimeSlot    `json:"timeSlots"`
 }
 
@@ -302,7 +310,6 @@ type IdleClassroomsResponse struct {
 	EndNode    string              `json:"endNode"`
 	CampusID   string              `json:"campusId,omitempty"`
 	BuildingID string              `json:"buildingId,omitempty"`
-	RoomType   string              `json:"roomType,omitempty"`
 	Items      []IdleClassroomItem `json:"items"`
 }
 

@@ -19,12 +19,12 @@ type Provider interface {
 	FetchGrades(ctx context.Context, spec config.SchoolSpec, claims auth.SessionClaims, termID, mode string) (model.GradesResponse, error)
 	FetchSocialGrades(ctx context.Context, spec config.SchoolSpec, claims auth.SessionClaims, query string) (model.SocialGradesResponse, error)
 	FetchExams(ctx context.Context, spec config.SchoolSpec, claims auth.SessionClaims, termID, query string) (model.ExamsResponse, error)
-	FetchTrainingPlan(ctx context.Context, spec config.SchoolSpec, claims auth.SessionClaims, source, nature, attr, query string) (model.TrainingPlanResponse, error)
+	FetchTrainingPlan(ctx context.Context, spec config.SchoolSpec, claims auth.SessionClaims, source, termID, nature, attr, query string) (model.TrainingPlanResponse, error)
 	FetchTeachingProgress(ctx context.Context, spec config.SchoolSpec, claims auth.SessionClaims, termID string) (model.TeachingProgressResponse, error)
 	FetchAcademicWarnings(ctx context.Context, spec config.SchoolSpec, claims auth.SessionClaims) (model.AcademicWarningsResponse, error)
 	FetchTextbooks(ctx context.Context, spec config.SchoolSpec, claims auth.SessionClaims, termID, query, course string) (model.TextbooksResponse, error)
 	FetchClassroomMeta(ctx context.Context, spec config.SchoolSpec, claims auth.SessionClaims, campusID, termID string) (model.ClassroomMetaResponse, error)
-	FetchIdleClassrooms(ctx context.Context, spec config.SchoolSpec, claims auth.SessionClaims, date, startNode, endNode, campusID, buildingID, roomType string) (model.IdleClassroomsResponse, error)
+	FetchIdleClassrooms(ctx context.Context, spec config.SchoolSpec, claims auth.SessionClaims, termID, date, startNode, endNode, campusID, buildingID string) (model.IdleClassroomsResponse, error)
 }
 
 // Registry dispatches school specifications to their underlying protocol drivers.

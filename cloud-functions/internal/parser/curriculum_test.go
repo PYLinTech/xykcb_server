@@ -1,6 +1,8 @@
 package parser
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"reflect"
 	"strings"
 	"testing"
@@ -184,5 +186,36 @@ func TestDOMHelpersNilSafety(t *testing.T) {
 		TextContent(nil) != "" ||
 		ExpandTableGrid(nil) != nil {
 		t.Fatal("nil DOM node helper returned unexpected non-zero value")
+	}
+}
+
+func TestCleanTextUniqueSortedIntsAndComputeCourseIDParity(t *testing.T) {
+	cleanCases := map[string]string{
+		"":                       "",
+		"   \t\n\u00a0 ":        "",
+		"高等数学":                   "高等数学",
+		"高等数学 1":                 "高等数学 1",
+		" \u00a0高等\t\n数学  A \r\n": "高等 数学 A",
+		"东一101　202":              "东一101 202",
+	}
+	for in, want := range cleanCases {
+		if got := CleanText(in); got != want {
+			t.Errorf("CleanText(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	if got := UniqueSortedInts([]int{0, -3, 5, 2, 5, 1, 2}); !reflect.DeepEqual(got, []int{1, 2, 5}) {
+		t.Fatalf("UniqueSortedInts got %v, want [1 2 5]", got)
+	}
+	if got := UniqueSortedInts([]int{0, -1}); got != nil {
+		t.Fatalf("UniqueSortedInts(non-positive) = %v, want nil", got)
+	}
+
+	gotID := ComputeCourseID("2026-2027-1", "CS101", "数据结构", "东一101", "张老师", 3, []int{1, 2, 3}, []int{1, 3, 5, 7})
+	refRaw := "2026-2027-1\x00CS101\x00数据结构\x00东一101\x00张老师\x003\x001,2,3\x001,3,5,7"
+	refSum := sha256.Sum256([]byte(refRaw))
+	wantID := hex.EncodeToString(refSum[:6])
+	if gotID != wantID {
+		t.Fatalf("ComputeCourseID = %q, want %q", gotID, wantID)
 	}
 }

@@ -1,8 +1,10 @@
 package qzjsxsd
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -15,6 +17,7 @@ import (
 	"golang.org/x/net/html"
 
 	"xykcb-server/internal/auth"
+	"xykcb-server/internal/cache"
 	"xykcb-server/internal/config"
 	"xykcb-server/internal/httpclient"
 	"xykcb-server/internal/model"
@@ -28,9 +31,11 @@ var (
 	reShowWeek     = regexp.MustCompile(`第\s*(\d+)\s*周(?:</[^>]+>)?\s*/\s*(\d+)\s*周`)
 	reZhTerm       = regexp.MustCompile(`(\d{4})\s*年\s*([秋春夏])\s*季学期`)
 	reLegendPair   = regexp.MustCompile(`\[([^\[\]]+)\]\s*([^\s,，;；\[]+)`)
-	reDigitsRun    = regexp.MustCompile(`^\d+$`)
-	reSectionPair  = regexp.MustCompile(`^(\d{2})(\d{2})节?$`)
-	shanghaiLoc    = time.FixedZone("Asia/Shanghai", 8*3600)
+	reDigitsRun          = regexp.MustCompile(`^\d+$`)
+	reSectionPair        = regexp.MustCompile(`^(\d{2})(\d{2})节?$`)
+	replacerLabelSpace   = strings.NewReplacer(" ", "", "\t", "", "　", "", "\u00a0", "")
+	replacerSectionLabel = strings.NewReplacer("第", "", "小节", "", "节", "", " ", "", "\t", "")
+	shanghaiLoc          = time.FixedZone("Asia/Shanghai", 8*3600)
 )
 
 func unsupportedCapabilityError(name string) error {
@@ -44,17 +49,17 @@ func checkPageOK(res httpclient.Response, doc *html.Node) error {
 	if res.Status < 200 || res.Status >= 300 {
 		return model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Upstream school portal returned unexpected HTTP status", nil)
 	}
-	body := res.Text()
+	raw := res.Bytes
 	if doc == nil {
-		doc, _ = html.Parse(strings.NewReader(body))
+		doc, _ = html.Parse(bytes.NewReader(raw))
 	}
-	if isLoginPage(res.URL, doc, body) {
+	if isLoginPage(res.URL, doc, raw) {
 		return model.NewAPIError(http.StatusUnauthorized, "SESSION_EXPIRED", "Upstream school session expired", nil)
 	}
-	if strings.Contains(body, "非法访问") {
+	if bytes.Contains(raw, []byte("非法访问")) {
 		return model.NewAPIError(http.StatusNotImplemented, "UNSUPPORTED_CAPABILITY", "This feature is not accessible on the school portal", nil)
 	}
-	if strings.Contains(body, "操作系统过于频繁") {
+	if bytes.Contains(raw, []byte("操作系统过于频繁")) {
 		return model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Upstream school portal rate-limited the request", nil)
 	}
 	return nil
@@ -69,52 +74,162 @@ func (p *Provider) FetchProfile(ctx context.Context, spec config.SchoolSpec, cla
 	if err != nil {
 		return model.UserProfile{}, err
 	}
-	return p.fetchProfileWithClient(ctx, client, spec, claims.Account)
+	prof, _, err := p.fetchProfileWithEnrollYear(ctx, client, spec, claims.Account)
+	return prof, err
 }
 
 func (p *Provider) fetchProfileWithClient(ctx context.Context, client *httpclient.Client, spec config.SchoolSpec, fallbackAccount string) (model.UserProfile, error) {
+	prof, _, err := p.fetchProfileWithEnrollYear(ctx, client, spec, fallbackAccount)
+	return prof, err
+}
+
+func (p *Provider) fetchProfileWithEnrollYear(ctx context.Context, client *httpclient.Client, spec config.SchoolSpec, fallbackAccount string) (model.UserProfile, string, error) {
 	res, err := client.Get(ctx, "/jsxsd/grxx/xsxx", nil)
 	if err != nil {
-		return model.UserProfile{}, err
+		return model.UserProfile{}, "", err
 	}
-	doc, err := html.Parse(strings.NewReader(res.Text()))
+	doc, err := html.Parse(bytes.NewReader(res.Bytes))
 	if err != nil {
-		return model.UserProfile{}, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Failed to parse profile HTML", err)
+		return model.UserProfile{}, "", model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Failed to parse profile HTML", err)
 	}
 	if err := checkPageOK(res, doc); err != nil {
-		return model.UserProfile{}, err
+		return model.UserProfile{}, "", err
 	}
 
-	profile := model.UserProfile{
-		School:    spec.ID,
-		StudentID: fallbackAccount,
-	}
 	table := parser.FindElementByID(doc, "table", "xjkpTable")
 	if table == nil {
-		return profile, nil
+		return model.UserProfile{
+			School:    spec.ID,
+			StudentID: fallbackAccount,
+		}, "", nil
 	}
 
+	profile, enrollYear := parseXJCardProfile(table, spec.ID, fallbackAccount)
+	return profile, enrollYear, nil
+}
+
+func splitInlineKV(txt string) (string, string, bool) {
+	if idx := strings.Index(txt, "："); idx > 0 {
+		k := strings.TrimSpace(txt[:idx])
+		v := strings.TrimSpace(txt[idx+len("："):])
+		return k, v, true
+	}
+	if idx := strings.Index(txt, ":"); idx > 0 {
+		k := strings.TrimSpace(txt[:idx])
+		v := strings.TrimSpace(txt[idx+1:])
+		return k, v, true
+	}
+	return "", "", false
+}
+
+func parseCellSpan(cell *html.Node, attr string) int {
+	n, err := strconv.Atoi(strings.TrimSpace(parser.Attr(cell, attr)))
+	if err != nil || n < 1 {
+		return 1
+	}
+	return n
+}
+
+func isAllTHCells(cells []*html.Node) bool {
+	if len(cells) == 0 {
+		return false
+	}
+	for _, c := range cells {
+		if !strings.EqualFold(c.Data, "th") {
+			return false
+		}
+	}
+	return true
+}
+
+func isNonPersonalSection(raw string) bool {
+	key := normalizeLabelKey(raw)
+	if key == "" {
+		return false
+	}
+	for _, kw := range []string{
+		"家庭", "成员", "亲属", "社会关系", "紧急联系", "联系人",
+		"简历", "经历", "奖惩", "异动", "变动",
+	} {
+		if strings.Contains(key, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPersonalSection(raw string) bool {
+	key := normalizeLabelKey(raw)
+	if key == "" {
+		return false
+	}
+	for _, kw := range []string{"基本", "个人", "学籍", "入学", "在校"} {
+		if strings.Contains(key, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseXJCardProfile(table *html.Node, schoolID, fallbackAccount string) (model.UserProfile, string) {
+	profile := model.UserProfile{
+		School:    schoolID,
+		StudentID: fallbackAccount,
+	}
+	enrollYear := ""
+	parsedStudentID := false
+	inIgnoredSection := false
+	ignoredRowsRemaining := 0
+
 	for _, row := range parser.TableRows(table) {
+		if ignoredRowsRemaining > 0 {
+			ignoredRowsRemaining--
+			continue
+		}
+
 		cells := parser.DirectChildren(row, "th", "td")
+		if len(cells) == 0 {
+			continue
+		}
+
+		// Full-width section banner row (e.g. <td colspan="6">家庭成员情况</td>).
+		if len(cells) == 1 {
+			banner := parser.TextContent(cells[0])
+			if _, _, hasKV := splitInlineKV(banner); !hasKV {
+				if isNonPersonalSection(banner) {
+					inIgnoredSection = true
+				} else if isPersonalSection(banner) {
+					inIgnoredSection = false
+				}
+				continue
+			}
+		}
+
+		// Left-side vertical category cell spanning multiple rows (e.g. <td rowspan="4">家庭成员</td>).
+		if firstSpan := parseCellSpan(cells[0], "rowspan"); firstSpan > 1 {
+			sectionTitle := parser.TextContent(cells[0])
+			if isNonPersonalSection(sectionTitle) {
+				ignoredRowsRemaining = firstSpan - 1
+				continue
+			}
+			if isPersonalSection(sectionTitle) {
+				inIgnoredSection = false
+			}
+		}
+
+		if inIgnoredSection || isAllTHCells(cells) {
+			continue
+		}
+
 		for i := 0; i < len(cells); i++ {
 			txt := parser.TextContent(cells[i])
 			if txt == "" {
 				continue
 			}
 			// Inline "键：值" cells (row 2 header: 院系/专业/学制/班级/学号).
-			if idx := strings.Index(txt, "："); idx > 0 {
-				k := strings.TrimSpace(txt[:idx])
-				v := strings.TrimSpace(txt[idx+len("："):])
+			if k, v, hasKV := splitInlineKV(txt); hasKV {
 				if v != "" {
-					assignProfileKV(&profile, k, v)
-					continue
-				}
-				txt = k
-			} else if idx := strings.Index(txt, ":"); idx > 0 {
-				k := strings.TrimSpace(txt[:idx])
-				v := strings.TrimSpace(txt[idx+1:])
-				if v != "" {
-					assignProfileKV(&profile, k, v)
+					assignProfileKV(&profile, &enrollYear, &parsedStudentID, k, v)
 					continue
 				}
 				txt = k
@@ -122,48 +237,74 @@ func (p *Provider) fetchProfileWithClient(ctx context.Context, client *httpclien
 			// Adjacent label -> value cells (rows 3+: 姓名/性别/出生日期/入学日期).
 			if i+1 < len(cells) {
 				nextVal := parser.TextContent(cells[i+1])
-				if assignProfileKV(&profile, txt, nextVal) {
+				if assignProfileKV(&profile, &enrollYear, &parsedStudentID, txt, nextVal) {
 					i++
 				}
 			}
 		}
 	}
-	return profile, nil
+
+	return profile, enrollYear
 }
 
-func assignProfileKV(p *model.UserProfile, key, val string) bool {
+func assignProfileKV(p *model.UserProfile, enrollYear *string, parsedStudentID *bool, key, val string) bool {
 	if val == "" {
 		return false
 	}
 	switch normalizeLabelKey(key) {
 	case "学号":
+		if parsedStudentID != nil && *parsedStudentID {
+			return false
+		}
 		p.StudentID = val
+		if parsedStudentID != nil {
+			*parsedStudentID = true
+		}
 		return true
 	case "姓名":
+		if p.Name != "" {
+			return false
+		}
 		p.Name = val
 		return true
 	case "性别":
+		if p.Gender != "" {
+			return false
+		}
 		p.Gender = val
 		return true
 	case "院系", "学院", "所在学院":
+		if p.Academy != "" {
+			return false
+		}
 		p.Academy = val
 		return true
 	case "专业":
+		if p.Major != "" {
+			return false
+		}
 		p.Major = val
 		return true
 	case "班级":
+		if p.ClassName != "" {
+			return false
+		}
 		p.ClassName = val
 		return true
 	case "出生日期":
+		if p.BirthDate != "" {
+			return false
+		}
 		p.BirthDate = val
 		return true
 	case "入学日期", "入学时间":
-		if len(val) >= 4 {
+		if enrollYear != nil && *enrollYear == "" && len(val) >= 4 {
 			if _, err := strconv.Atoi(val[:4]); err == nil {
-				p.Grade = val[:4]
+				*enrollYear = val[:4]
+				return true
 			}
 		}
-		return true
+		return false
 	default:
 		return false
 	}
@@ -171,7 +312,7 @@ func assignProfileKV(p *model.UserProfile, key, val string) bool {
 
 func normalizeLabelKey(raw string) string {
 	s := parser.CleanText(raw)
-	s = strings.NewReplacer(" ", "", "\t", "", "　", "", "\u00a0", "").Replace(s)
+	s = replacerLabelSpace.Replace(s)
 	return strings.TrimRight(s, ":：")
 }
 
@@ -193,24 +334,39 @@ func (p *Provider) FetchGrades(ctx context.Context, spec config.SchoolSpec, clai
 	}
 	targetTerm := strings.TrimSpace(termID)
 
+	subCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	var (
-		terms   []model.TermMeta
-		listRes httpclient.Response
-		listErr error
-		wg      sync.WaitGroup
+		terms      []model.TermMeta
+		qUnauthErr error
+		listRes    httpclient.Response
+		listErr    error
+		wg         sync.WaitGroup
 	)
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		qRes, qErr := client.Get(ctx, "/jsxsd/kscj/cjcx_query", nil)
+		qRes, qErr := client.Get(subCtx, "/jsxsd/kscj/cjcx_query", nil)
 		if qErr != nil {
+			if isUnauthorizedErr(qErr) {
+				qUnauthErr = qErr
+				cancel()
+			}
 			return
 		}
-		qDoc, parseErr := html.Parse(strings.NewReader(qRes.Text()))
-		if parseErr != nil || checkPageOK(qRes, qDoc) != nil {
+		qDoc, parseErr := html.Parse(bytes.NewReader(qRes.Bytes))
+		if parseErr != nil {
 			return
 		}
-		terms, _ = extractTermOptions(qDoc, spec.TermPattern)
+		if chkErr := checkPageOK(qRes, qDoc); chkErr != nil {
+			if isUnauthorizedErr(chkErr) {
+				qUnauthErr = chkErr
+				cancel()
+			}
+			return
+		}
+		terms, _ = extractTermOptions(qDoc, spec)
 	}()
 	go func() {
 		defer wg.Done()
@@ -219,14 +375,20 @@ func (p *Provider) FetchGrades(ctx context.Context, spec config.SchoolSpec, clai
 		fields.Set("kcxz", "")
 		fields.Set("kcmc", "")
 		fields.Set("xsfs", xsfs)
-		listRes, listErr = client.PostForm(ctx, "/jsxsd/kscj/cjcx_list", fields, nil)
+		listRes, listErr = client.PostForm(subCtx, "/jsxsd/kscj/cjcx_list", fields, nil)
+		if listErr != nil {
+			cancel()
+		}
 	}()
 	wg.Wait()
 
+	if qUnauthErr != nil {
+		return model.GradesResponse{}, qUnauthErr
+	}
 	if listErr != nil {
 		return model.GradesResponse{}, listErr
 	}
-	doc, err := html.Parse(strings.NewReader(listRes.Text()))
+	doc, err := html.Parse(bytes.NewReader(listRes.Bytes))
 	if err != nil {
 		return model.GradesResponse{}, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Failed to parse grades HTML", err)
 	}
@@ -234,10 +396,9 @@ func (p *Provider) FetchGrades(ctx context.Context, spec config.SchoolSpec, clai
 		return model.GradesResponse{}, err
 	}
 
-	rawText := listRes.Text()
-	avgGPA := firstSubmatch(reAvgGPA, rawText)
-	avgScore := firstSubmatch(reAvgScore, rawText)
-	totalCreditsText := firstSubmatch(reTotalCredits, rawText)
+	avgGPA := firstSubmatchBytes(reAvgGPA, listRes.Bytes)
+	avgScore := firstSubmatchBytes(reAvgScore, listRes.Bytes)
+	totalCreditsText := firstSubmatchBytes(reTotalCredits, listRes.Bytes)
 
 	items := make([]model.GradeItem, 0)
 	var calcCredits, calcGradePoints float64
@@ -327,7 +488,7 @@ func (p *Provider) FetchSocialGrades(ctx context.Context, spec config.SchoolSpec
 	if err != nil {
 		return model.SocialGradesResponse{}, err
 	}
-	doc, err := html.Parse(strings.NewReader(res.Text()))
+	doc, err := html.Parse(bytes.NewReader(res.Bytes))
 	if err != nil {
 		return model.SocialGradesResponse{}, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Failed to parse social grades HTML", err)
 	}
@@ -433,9 +594,26 @@ func (p *Provider) FetchExams(ctx context.Context, spec config.SchoolSpec, claim
 	}
 	targetTerm := strings.TrimSpace(termID)
 	if targetTerm == "" {
-		if qRes, qErr := client.Get(ctx, "/jsxsd/xsks/xsksap_query", nil); qErr == nil {
-			if qDoc, pErr := html.Parse(strings.NewReader(qRes.Text())); pErr == nil && checkPageOK(qRes, qDoc) == nil {
-				_, targetTerm = extractTermOptions(qDoc, spec.TermPattern)
+		if tid, ok := p.getCachedCurrentTerm(ctx, spec.BaseURL); ok && tid != "" {
+			targetTerm = tid
+		} else {
+			qRes, qErr := client.Get(ctx, "/jsxsd/xsks/xsksap_query", nil)
+			if qErr != nil {
+				if isUnauthorizedErr(qErr) {
+					return model.ExamsResponse{}, qErr
+				}
+			} else {
+				qDoc, pErr := html.Parse(bytes.NewReader(qRes.Bytes))
+				if pErr == nil {
+					if chkErr := checkPageOK(qRes, qDoc); chkErr != nil {
+						if isUnauthorizedErr(chkErr) {
+							return model.ExamsResponse{}, chkErr
+						}
+					} else {
+						_, targetTerm = extractTermOptions(qDoc, spec)
+						p.setCachedCurrentTerm(spec.BaseURL, targetTerm)
+					}
+				}
 			}
 		}
 	}
@@ -450,7 +628,7 @@ func (p *Provider) FetchExams(ctx context.Context, spec config.SchoolSpec, claim
 	if err != nil {
 		return model.ExamsResponse{}, err
 	}
-	doc, err := html.Parse(strings.NewReader(res.Text()))
+	doc, err := html.Parse(bytes.NewReader(res.Bytes))
 	if err != nil {
 		return model.ExamsResponse{}, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Failed to parse exam arrangement HTML", err)
 	}
@@ -499,7 +677,7 @@ func (p *Provider) FetchExams(ctx context.Context, spec config.SchoolSpec, claim
 }
 
 // FetchTrainingPlan fetches guidance (/jsxsd/pyfa/topyfamx) or execution (/jsxsd/pyfa/pyfa_query) curriculum plans.
-func (p *Provider) FetchTrainingPlan(ctx context.Context, spec config.SchoolSpec, claims auth.SessionClaims, source, nature, attr, query string) (model.TrainingPlanResponse, error) {
+func (p *Provider) FetchTrainingPlan(ctx context.Context, spec config.SchoolSpec, claims auth.SessionClaims, source, termID, nature, attr, query string) (model.TrainingPlanResponse, error) {
 	if !spec.HasCapability("training_plan") {
 		return model.TrainingPlanResponse{}, unsupportedCapabilityError("Training plan")
 	}
@@ -523,12 +701,19 @@ func (p *Provider) FetchTrainingPlan(ctx context.Context, spec config.SchoolSpec
 		return model.TrainingPlanResponse{}, err
 	}
 
+	termFilter := ""
+	if normSource == "execution" {
+		termFilter = strings.TrimSpace(termID)
+	}
 	natFilter := strings.TrimSpace(nature)
 	attrFilter := strings.TrimSpace(attr)
 	qLower := strings.ToLower(strings.TrimSpace(query))
 
 	filtered := make([]model.TrainingPlanItem, 0, len(items))
 	for _, it := range items {
+		if termFilter != "" && strings.TrimSpace(it.OpenSemester) != termFilter {
+			continue
+		}
 		if natFilter != "" && !strings.Contains(it.CourseNature, natFilter) {
 			continue
 		}
@@ -542,6 +727,7 @@ func (p *Provider) FetchTrainingPlan(ctx context.Context, spec config.SchoolSpec
 	}
 	return model.TrainingPlanResponse{
 		Source: normSource,
+		TermID: termFilter,
 		Items:  filtered,
 	}, nil
 }
@@ -551,7 +737,7 @@ func (p *Provider) fetchGuidancePlan(ctx context.Context, client *httpclient.Cli
 	if err != nil {
 		return nil, err
 	}
-	doc, err := html.Parse(strings.NewReader(res.Text()))
+	doc, err := html.Parse(bytes.NewReader(res.Bytes))
 	if err != nil {
 		return nil, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Failed to parse guidance training plan HTML", err)
 	}
@@ -610,7 +796,7 @@ func (p *Provider) fetchGuidancePlan(ctx context.Context, client *httpclient.Cli
 			CourseName:    name,
 			Credit:        strByHeader(row, colMap, "学分"),
 			TotalHours:    strByHeader(row, colMap, "总学时"),
-			OpenSemester:  NormalizeTermID(strByHeader(row, colMap, "开设学期")),
+			OpenSemester:  parser.NormalizeOpenSemester(NormalizeTermID(strByHeader(row, colMap, "开设学期"))),
 			CourseAttr:    strByHeader(row, colMap, "课程属性"),
 			CourseNature:  strByHeader(row, colMap, "课程性质"),
 			CourseSystem:  strByHeader(row, colMap, "课程体系"),
@@ -626,7 +812,7 @@ func (p *Provider) fetchExecutionPlan(ctx context.Context, client *httpclient.Cl
 	if err != nil {
 		return nil, err
 	}
-	doc, err := html.Parse(strings.NewReader(res.Text()))
+	doc, err := html.Parse(bytes.NewReader(res.Bytes))
 	if err != nil {
 		return nil, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Failed to parse execution plan HTML", err)
 	}
@@ -675,30 +861,121 @@ func (p *Provider) FetchTeachingProgress(ctx context.Context, spec config.School
 	}
 
 	targetTerm := strings.TrimSpace(termID)
-	curWeek, _, _ := p.fetchHomeCurrentWeek(ctx, client)
+	baseKey := strings.TrimRight(strings.TrimSpace(spec.BaseURL), "/")
+	hwCached, hasHW := p.homeWeekCache.GetWithContext(ctx, "homeWeek|"+baseKey)
+	ctCached, hasCT := p.getCachedCurrentTerm(ctx, spec.BaseURL)
+
+	curWeek := 0
+	if hasHW {
+		curWeek = hwCached.CurrentWeek
+	}
 	currentTerm := ""
-	if targetTerm == "" || curWeek > 0 {
-		if termsRes, tErr := p.fetchTermsWithClient(ctx, client, spec); tErr == nil {
-			currentTerm = termsRes.CurrentTermID
-			if targetTerm == "" {
-				targetTerm = currentTerm
-			}
+	if hasCT {
+		currentTerm = ctCached
+		if targetTerm == "" {
+			targetTerm = currentTerm
 		}
 	}
 
-	res, err := client.Get(ctx, "/jsxsd/pyfa/pyfajc_query", nil)
-	if err != nil {
-		return model.TeachingProgressResponse{}, err
-	}
-	doc, err := html.Parse(strings.NewReader(res.Text()))
-	if err != nil {
-		return model.TeachingProgressResponse{}, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Failed to parse teaching progress HTML", err)
-	}
-	if err := checkPageOK(res, doc); err != nil {
-		return model.TeachingProgressResponse{}, err
+	subCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		res       httpclient.Response
+		doc       *html.Node
+		pageErr   error
+		hwErr     error
+		termsErr  error
+		termsRes  model.TermsResponse
+		needTerms = !hasCT && (targetTerm == "" || (hasHW && curWeek > 0))
+		wg        sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		var getErr error
+		res, getErr = client.Get(subCtx, "/jsxsd/pyfa/pyfajc_query", nil)
+		if getErr != nil {
+			pageErr = getErr
+			cancel()
+			return
+		}
+		parsedDoc, parseErr := html.Parse(bytes.NewReader(res.Bytes))
+		if parseErr != nil {
+			pageErr = model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Failed to parse teaching progress HTML", parseErr)
+			cancel()
+			return
+		}
+		if chkErr := checkPageOK(res, parsedDoc); chkErr != nil {
+			pageErr = chkErr
+			cancel()
+			return
+		}
+		doc = parsedDoc
+	}()
+
+	if !hasHW {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			hw, hErr := p.getHomeCurrentWeek(subCtx, client, spec)
+			if hErr != nil {
+				hwErr = hErr
+				if isUnauthorizedErr(hErr) {
+					cancel()
+				}
+				return
+			}
+			curWeek = hw.CurrentWeek
+			if targetTerm != "" && !hasCT && curWeek > 0 {
+				var tErr error
+				termsRes, tErr = p.fetchTermsWithClient(subCtx, client, spec)
+				if tErr != nil {
+					termsErr = tErr
+					if isUnauthorizedErr(tErr) {
+						cancel()
+					}
+				}
+			}
+		}()
 	}
 
-	legend := parseProgressLegend(res.Text())
+	if needTerms {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var tErr error
+			termsRes, tErr = p.fetchTermsWithClient(subCtx, client, spec)
+			if tErr != nil {
+				termsErr = tErr
+				if isUnauthorizedErr(tErr) {
+					cancel()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	if isUnauthorizedErr(pageErr) {
+		return model.TeachingProgressResponse{}, pageErr
+	}
+	if isUnauthorizedErr(hwErr) {
+		return model.TeachingProgressResponse{}, hwErr
+	}
+	if isUnauthorizedErr(termsErr) {
+		return model.TeachingProgressResponse{}, termsErr
+	}
+	if pageErr != nil {
+		return model.TeachingProgressResponse{}, pageErr
+	}
+	if !hasCT && termsErr == nil && termsRes.CurrentTermID != "" {
+		currentTerm = termsRes.CurrentTermID
+		if targetTerm == "" {
+			targetTerm = currentTerm
+		}
+	}
+
+	legend := parseProgressLegend(res.Bytes)
 	items := make([]model.TeachingProgressItem, 0)
 
 	if tbl := parser.FindElementByID(doc, "table", "dataList"); tbl != nil {
@@ -777,7 +1054,7 @@ func buildProgressItems(cells []*html.Node, weekHeaders []string, legend map[str
 	return items
 }
 
-func parseProgressLegend(rawHTML string) map[string]string {
+func parseProgressLegend(rawHTML []byte) map[string]string {
 	m := map[string]string{
 		"★": "军训",
 		"L": "理论教学",
@@ -796,9 +1073,9 @@ func parseProgressLegend(rawHTML string) map[string]string {
 		"#": "毕业答辩",
 		"$": "待成立",
 	}
-	for _, sub := range reLegendPair.FindAllStringSubmatch(rawHTML, -1) {
-		k := strings.TrimSpace(sub[1])
-		v := strings.TrimSpace(sub[2])
+	for _, sub := range reLegendPair.FindAllSubmatch(rawHTML, -1) {
+		k := strings.TrimSpace(string(sub[1]))
+		v := strings.TrimSpace(string(sub[2]))
 		if k != "" && v != "" {
 			m[k] = v
 		}
@@ -841,7 +1118,7 @@ func (p *Provider) FetchAcademicWarnings(ctx context.Context, spec config.School
 	if err != nil {
 		return model.AcademicWarningsResponse{}, err
 	}
-	doc, err := html.Parse(strings.NewReader(res.Text()))
+	doc, err := html.Parse(bytes.NewReader(res.Bytes))
 	if err != nil {
 		return model.AcademicWarningsResponse{}, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Failed to parse academic warnings HTML", err)
 	}
@@ -893,11 +1170,15 @@ func (p *Provider) FetchTextbooks(ctx context.Context, spec config.SchoolSpec, c
 
 	targetTerm := strings.TrimSpace(termID)
 	if targetTerm == "" {
-		termsRes, tErr := p.fetchTermsWithClient(ctx, client, spec)
-		if tErr != nil {
-			return model.TextbooksResponse{}, tErr
+		if tid, ok := p.getCachedCurrentTerm(ctx, spec.BaseURL); ok && tid != "" {
+			targetTerm = tid
+		} else {
+			termsRes, tErr := p.fetchTermsWithClient(ctx, client, spec)
+			if tErr != nil {
+				return model.TextbooksResponse{}, tErr
+			}
+			targetTerm = termsRes.CurrentTermID
 		}
-		targetTerm = termsRes.CurrentTermID
 	}
 	yearParam := targetTerm
 	if len(yearParam) >= 9 {
@@ -905,6 +1186,9 @@ func (p *Provider) FetchTextbooks(ctx context.Context, spec config.SchoolSpec, c
 	}
 
 	prefix := strings.TrimRight(firstNonEmpty(spec.TextbookPathPrefix, "/jsxsd/nxsjc"), "/")
+
+	subCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
 	var (
 		zmRes, qrRes httpclient.Response
@@ -914,11 +1198,17 @@ func (p *Provider) FetchTextbooks(ctx context.Context, spec config.SchoolSpec, c
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		zmRes, zmErr = client.PostForm(ctx, prefix+"/xsjczm", url.Values{"xnxqid": {yearParam}}, nil)
+		zmRes, zmErr = client.PostForm(subCtx, prefix+"/xsjczm", url.Values{"xnxqid": {yearParam}}, nil)
+		if isUnauthorizedErr(zmErr) {
+			cancel()
+		}
 	}()
 	go func() {
 		defer wg.Done()
-		qrRes, qrErr = client.PostForm(ctx, prefix+"/xsjcqr", url.Values{"xnxqid": {targetTerm}}, nil)
+		qrRes, qrErr = client.PostForm(subCtx, prefix+"/xsjcqr", url.Values{"xnxqid": {targetTerm}}, nil)
+		if isUnauthorizedErr(qrErr) {
+			cancel()
+		}
 	}()
 	wg.Wait()
 
@@ -952,7 +1242,10 @@ func (p *Provider) FetchTextbooks(ctx context.Context, spec config.SchoolSpec, c
 	}
 
 	parseZM := func(res httpclient.Response) (int, error) {
-		zmDoc, _ := html.Parse(strings.NewReader(res.Text()))
+		zmDoc, pErr := html.Parse(bytes.NewReader(res.Bytes))
+		if pErr != nil {
+			return 0, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Failed to parse textbooks proof HTML", pErr)
+		}
 		if err := checkPageOK(res, zmDoc); err != nil {
 			return 0, err
 		}
@@ -1010,34 +1303,36 @@ func (p *Provider) FetchTextbooks(ctx context.Context, spec config.SchoolSpec, c
 	}
 
 	if qrErr == nil {
-		qrDoc, _ := html.Parse(strings.NewReader(qrRes.Text()))
-		if err := checkPageOK(qrRes, qrDoc); err != nil {
-			if isUnauthorizedErr(err) {
-				return model.TextbooksResponse{}, err
-			}
-		} else {
-			for _, tbl := range parser.FindElements(qrDoc, "table", "") {
-				rows := parser.TableRows(tbl)
-				if len(rows) <= 1 {
-					continue
+		qrDoc, qParseErr := html.Parse(bytes.NewReader(qrRes.Bytes))
+		if qParseErr == nil {
+			if err := checkPageOK(qrRes, qrDoc); err != nil {
+				if isUnauthorizedErr(err) {
+					return model.TextbooksResponse{}, err
 				}
-				cols := buildHeaderIndex(parser.DirectChildren(rows[0], "th", "td"))
-				if _, ok := cols["教材名称"]; !ok {
-					continue
-				}
-				for _, row := range rows[1:] {
-					cells := parser.DirectChildren(row, "th", "td")
-					if len(cells) < 4 || isNoDataRow(cells) {
+			} else {
+				for _, tbl := range parser.FindElements(qrDoc, "table", "") {
+					rows := parser.TableRows(tbl)
+					if len(rows) <= 1 {
 						continue
 					}
-					addItem(model.TextbookItem{
-						CourseName:   firstNonEmpty(cellByHeader(cells, cols, "课程名称"), cellByHeader(cells, cols, "课程")),
-						TextbookName: cellByHeader(cells, cols, "教材名称"),
-						ISBN:         cellByHeader(cells, cols, "ISBN书号"),
-						Publisher:    cellByHeader(cells, cols, "出版社"),
-						Edition:      firstNonEmpty(cellByHeader(cells, cols, "版次"), cellByHeader(cells, cols, "版本")),
-						UnitPrice:    firstNonEmpty(cellByHeader(cells, cols, "定价"), cellByHeader(cells, cols, "教材定价")),
-					})
+					cols := buildHeaderIndex(parser.DirectChildren(rows[0], "th", "td"))
+					if _, ok := cols["教材名称"]; !ok {
+						continue
+					}
+					for _, row := range rows[1:] {
+						cells := parser.DirectChildren(row, "th", "td")
+						if len(cells) < 4 || isNoDataRow(cells) {
+							continue
+						}
+						addItem(model.TextbookItem{
+							CourseName:   firstNonEmpty(cellByHeader(cells, cols, "课程名称"), cellByHeader(cells, cols, "课程")),
+							TextbookName: cellByHeader(cells, cols, "教材名称"),
+							ISBN:         cellByHeader(cells, cols, "ISBN书号"),
+							Publisher:    cellByHeader(cells, cols, "出版社"),
+							Edition:      firstNonEmpty(cellByHeader(cells, cols, "版次"), cellByHeader(cells, cols, "版本")),
+							UnitPrice:    firstNonEmpty(cellByHeader(cells, cols, "定价"), cellByHeader(cells, cols, "教材定价")),
+						})
+					}
 				}
 			}
 		}
@@ -1059,6 +1354,40 @@ func (p *Provider) FetchTextbooks(ctx context.Context, spec config.SchoolSpec, c
 	return model.TextbooksResponse{TermID: targetTerm, Items: items}, nil
 }
 
+func (p *Provider) fetchClassroomFormPage(ctx context.Context, client *httpclient.Client, spec config.SchoolSpec) (classroomFormMeta, error) {
+	res, err := client.Get(ctx, "/jsxsd/kbcx/kbxx_classroom", nil)
+	if err != nil {
+		return classroomFormMeta{}, err
+	}
+	doc, err := html.Parse(bytes.NewReader(res.Bytes))
+	if err != nil {
+		return classroomFormMeta{}, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Failed to parse classroom query HTML", err)
+	}
+	if err := checkPageOK(res, doc); err != nil {
+		return classroomFormMeta{}, err
+	}
+	campuses := extractSelectNamedOptions(doc, "xqid")
+	allTerms, selectedTerm := extractTermOptions(doc, spec)
+	kbjcmsid := firstNonEmpty(selectedOptionValue(doc, "kbjcmsid"), "09C5B51490E34AF5BED276F080E47CEA")
+	if len(campuses) == 0 && len(allTerms) == 0 {
+		return classroomFormMeta{}, errors.New("empty classroom form metadata")
+	}
+	p.setCachedCurrentTerm(spec.BaseURL, selectedTerm)
+	return classroomFormMeta{
+		Campuses:     campuses,
+		AllTerms:     allTerms,
+		SelectedTerm: selectedTerm,
+		KbjcmsID:     kbjcmsid,
+	}, nil
+}
+
+func (p *Provider) getClassroomFormMeta(ctx context.Context, client *httpclient.Client, spec config.SchoolSpec) (classroomFormMeta, error) {
+	key := "cform|" + strings.TrimRight(strings.TrimSpace(spec.BaseURL), "/")
+	return p.classFormCache.GetOrFetch(ctx, key, classroomFormMetaTTL, func(fetchCtx context.Context) (classroomFormMeta, error) {
+		return p.fetchClassroomFormPage(fetchCtx, client, spec)
+	})
+}
+
 // FetchClassroomMeta fetches campuses, buildings, and term calendar bounds from /jsxsd/kbcx/kbxx_classroom.
 func (p *Provider) FetchClassroomMeta(ctx context.Context, spec config.SchoolSpec, claims auth.SessionClaims, campusID, termID string) (model.ClassroomMetaResponse, error) {
 	if !spec.HasCapability("classrooms") {
@@ -1069,26 +1398,47 @@ func (p *Provider) FetchClassroomMeta(ctx context.Context, spec config.SchoolSpe
 		return model.ClassroomMetaResponse{}, err
 	}
 
-	res, err := client.Get(ctx, "/jsxsd/kbcx/kbxx_classroom", nil)
+	meta, err := p.getClassroomFormMeta(ctx, client, spec)
 	if err != nil {
-		return model.ClassroomMetaResponse{}, err
-	}
-	doc, err := html.Parse(strings.NewReader(res.Text()))
-	if err != nil {
-		return model.ClassroomMetaResponse{}, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Failed to parse classroom query HTML", err)
-	}
-	if err := checkPageOK(res, doc); err != nil {
 		return model.ClassroomMetaResponse{}, err
 	}
 
-	campuses := extractSelectNamedOptions(doc, "xqid")
-	_, selectedTerm := extractTermOptions(doc, spec.TermPattern)
-	targetTerm := firstNonEmpty(strings.TrimSpace(termID), selectedTerm)
+	if reqCampus := strings.TrimSpace(campusID); reqCampus != "" && !cache.IsForceRefresh(ctx) {
+		found := false
+		for _, cOpt := range meta.Campuses {
+			if cOpt.ID == reqCampus {
+				found = true
+				break
+			}
+		}
+		if !found {
+			baseKey := strings.TrimRight(strings.TrimSpace(spec.BaseURL), "/")
+			p.classFormCache.Delete("cform|" + baseKey)
+			if freshMeta, fErr := p.getClassroomFormMeta(cache.WithForceRefresh(ctx), client, spec); fErr == nil {
+				meta = freshMeta
+			} else if isUnauthorizedErr(fErr) {
+				return model.ClassroomMetaResponse{}, fErr
+			}
+		}
+	}
+
+	campuses := append([]model.NamedOption(nil), meta.Campuses...)
+	targetTerm := firstNonEmpty(strings.TrimSpace(termID), meta.SelectedTerm)
 
 	targetCampus := strings.TrimSpace(campusID)
 	if targetCampus == "" && len(campuses) > 0 {
 		targetCampus = campuses[0].ID
 	}
+
+	if targetCampus == "" {
+		// Ensure upstream session is verified live even when no campus triggers getJxlByAjax.
+		if _, liveErr := p.fetchClassroomFormPage(ctx, client, spec); liveErr != nil {
+			return model.ClassroomMetaResponse{}, liveErr
+		}
+	}
+
+	subCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
 	var (
 		buildings []model.NamedOption
@@ -1104,15 +1454,21 @@ func (p *Provider) FetchClassroomMeta(ctx context.Context, spec config.SchoolSpe
 		if targetCampus == "" {
 			return
 		}
-		bRes, bErr := client.PostForm(ctx, "/jsxsd/kbcx/getJxlByAjax", url.Values{"xqid": {targetCampus}}, map[string]string{
+		bRes, bErr := client.PostForm(subCtx, "/jsxsd/kbcx/getJxlByAjax", url.Values{"xqid": {targetCampus}}, map[string]string{
 			"X-Requested-With": "XMLHttpRequest",
 		})
 		if bErr != nil {
 			bldgErr = bErr
+			if isUnauthorizedErr(bErr) {
+				cancel()
+			}
 			return
 		}
 		if bRes.Status < 200 || bRes.Status >= 300 {
 			bldgErr = checkPageOK(bRes, nil)
+			if isUnauthorizedErr(bldgErr) {
+				cancel()
+			}
 			return
 		}
 		var rows []struct {
@@ -1129,6 +1485,9 @@ func (p *Provider) FetchClassroomMeta(ctx context.Context, spec config.SchoolSpe
 		}
 		if pErr := checkPageOK(bRes, nil); pErr != nil {
 			bldgErr = pErr
+			if isUnauthorizedErr(pErr) {
+				cancel()
+			}
 		}
 	}()
 	go func() {
@@ -1136,14 +1495,16 @@ func (p *Provider) FetchClassroomMeta(ctx context.Context, spec config.SchoolSpe
 		if targetTerm == "" {
 			return
 		}
-		calHTML, cErr := p.fetchCalendarHTML(ctx, client, spec, targetTerm)
+		bounds, cErr := p.fetchCalendarBounds(subCtx, client, spec, targetTerm)
 		if cErr != nil {
 			calErr = cErr
+			if isUnauthorizedErr(cErr) {
+				cancel()
+			}
 			return
 		}
-		if calDoc, dErr := html.Parse(strings.NewReader(calHTML)); dErr == nil {
-			startDate, endDate, _ = parser.CalendarBoundsFromDOM(calDoc, spec.DefaultSunday0)
-		}
+		startDate = bounds.StartDate
+		endDate = bounds.EndDate
 	}()
 	wg.Wait()
 
@@ -1156,17 +1517,17 @@ func (p *Provider) FetchClassroomMeta(ctx context.Context, spec config.SchoolSpe
 
 	return model.ClassroomMetaResponse{
 		TermID:    targetTerm,
+		CampusID:  targetCampus,
 		StartDate: startDate,
 		EndDate:   endDate,
 		Campuses:  nonNilNamed(campuses),
 		Buildings: nonNilNamed(buildings),
-		RoomTypes: []model.NamedOption{},
 		TimeSlots: append([]model.TimeSlot(nil), spec.TimeSlots...),
 	}, nil
 }
 
 // FetchIdleClassrooms resolves a date to term/week/weekday and queries /jsxsd/kbcx/kbxx_classroom_ifr.
-func (p *Provider) FetchIdleClassrooms(ctx context.Context, spec config.SchoolSpec, claims auth.SessionClaims, date, startNode, endNode, campusID, buildingID, roomType string) (model.IdleClassroomsResponse, error) {
+func (p *Provider) FetchIdleClassrooms(ctx context.Context, spec config.SchoolSpec, claims auth.SessionClaims, termID, date, startNode, endNode, campusID, buildingID string) (model.IdleClassroomsResponse, error) {
 	if !spec.HasCapability("classrooms") {
 		return model.IdleClassroomsResponse{}, unsupportedCapabilityError("Idle classrooms")
 	}
@@ -1185,33 +1546,45 @@ func (p *Provider) FetchIdleClassrooms(ctx context.Context, spec config.SchoolSp
 		return model.IdleClassroomsResponse{}, err
 	}
 
-	qRes, err := client.Get(ctx, "/jsxsd/kbcx/kbxx_classroom", nil)
+	meta, err := p.getClassroomFormMeta(ctx, client, spec)
 	if err != nil {
-		return model.IdleClassroomsResponse{}, err
-	}
-	qDoc, err := html.Parse(strings.NewReader(qRes.Text()))
-	if err != nil {
-		return model.IdleClassroomsResponse{}, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Failed to parse classroom query page", err)
-	}
-	if err := checkPageOK(qRes, qDoc); err != nil {
 		return model.IdleClassroomsResponse{}, err
 	}
 
-	allTerms, selectedTerm := extractTermOptions(qDoc, spec.TermPattern)
-	kbjcmsid := firstNonEmpty(selectedOptionValue(qDoc, "kbjcmsid"), "09C5B51490E34AF5BED276F080E47CEA")
 	targetCampus := strings.TrimSpace(campusID)
-	if targetCampus == "" {
-		if campuses := extractSelectNamedOptions(qDoc, "xqid"); len(campuses) > 0 {
-			targetCampus = campuses[0].ID
-		}
+	if targetCampus == "" && len(meta.Campuses) > 0 {
+		targetCampus = meta.Campuses[0].ID
 	}
 	if targetCampus == "" {
 		targetCampus = "1"
 	}
 
-	termID, weekNo, err := p.resolveDateToWeek(ctx, client, spec, targetDate, selectedTerm, allTerms)
+	reqTerm := strings.TrimSpace(termID)
+	resolvedTerm, weekNo, err := p.resolveDateToWeek(ctx, client, spec, targetDate, reqTerm, meta.SelectedTerm, meta.AllTerms)
 	if err != nil {
-		return model.IdleClassroomsResponse{}, err
+		var apiErr *model.APIError
+		if errors.As(err, &apiErr) && apiErr.Code == "BAD_REQUEST" && !cache.IsForceRefresh(ctx) {
+			baseKey := strings.TrimRight(strings.TrimSpace(spec.BaseURL), "/")
+			p.classFormCache.Delete("cform|" + baseKey)
+			p.calCache.DeletePrefix("cal|" + baseKey + "|")
+			forceCtx := cache.WithForceRefresh(ctx)
+			freshMeta, mErr := p.getClassroomFormMeta(forceCtx, client, spec)
+			if mErr != nil {
+				return model.IdleClassroomsResponse{}, mErr
+			}
+			meta = freshMeta
+			targetCampus = strings.TrimSpace(campusID)
+			if targetCampus == "" && len(meta.Campuses) > 0 {
+				targetCampus = meta.Campuses[0].ID
+			}
+			if targetCampus == "" {
+				targetCampus = "1"
+			}
+			resolvedTerm, weekNo, err = p.resolveDateToWeek(forceCtx, client, spec, targetDate, reqTerm, meta.SelectedTerm, meta.AllTerms)
+		}
+		if err != nil {
+			return model.IdleClassroomsResponse{}, err
+		}
 	}
 
 	skxq := int(targetDate.Weekday())
@@ -1224,8 +1597,8 @@ func (p *Provider) FetchIdleClassrooms(ctx context.Context, spec config.SchoolSp
 	eNode := fmt.Sprintf("%02d", eNum)
 
 	form := url.Values{}
-	form.Set("xnxqh", termID)
-	form.Set("kbjcmsid", kbjcmsid)
+	form.Set("xnxqh", resolvedTerm)
+	form.Set("kbjcmsid", meta.KbjcmsID)
 	form.Set("xqid", targetCampus)
 	form.Set("jzwid", strings.TrimSpace(buildingID))
 	form.Set("zc1", wkStr)
@@ -1239,7 +1612,7 @@ func (p *Provider) FetchIdleClassrooms(ctx context.Context, spec config.SchoolSp
 	if err != nil {
 		return model.IdleClassroomsResponse{}, err
 	}
-	ifrDoc, err := html.Parse(strings.NewReader(ifrRes.Text()))
+	ifrDoc, err := html.Parse(bytes.NewReader(ifrRes.Bytes))
 	if err != nil {
 		return model.IdleClassroomsResponse{}, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Failed to parse classroom schedule grid", err)
 	}
@@ -1254,20 +1627,21 @@ func (p *Provider) FetchIdleClassrooms(ctx context.Context, spec config.SchoolSp
 		EndNode:    eNode,
 		CampusID:   targetCampus,
 		BuildingID: strings.TrimSpace(buildingID),
-		RoomType:   strings.TrimSpace(roomType),
 		Items:      items,
 	}, nil
 }
 
-func (p *Provider) resolveDateToWeek(ctx context.Context, client *httpclient.Client, spec config.SchoolSpec, targetDate time.Time, selectedTerm string, allTerms []model.TermMeta) (string, int, error) {
+func (p *Provider) resolveDateToWeek(ctx context.Context, client *httpclient.Client, spec config.SchoolSpec, targetDate time.Time, preferredTerm, selectedTerm string, allTerms []model.TermMeta) (string, int, error) {
 	candidates := []string{}
 	seen := map[string]bool{}
 	addCand := func(tid string) {
+		tid = strings.TrimSpace(tid)
 		if tid != "" && !seen[tid] {
 			seen[tid] = true
 			candidates = append(candidates, tid)
 		}
 	}
+	addCand(preferredTerm)
 	addCand(selectedTerm)
 	y := targetDate.Year()
 	for _, t := range allTerms {
@@ -1277,22 +1651,17 @@ func (p *Provider) resolveDateToWeek(ctx context.Context, client *httpclient.Cli
 	}
 
 	for i, tid := range candidates {
-		if i >= 4 {
+		if i >= 12 {
 			break
 		}
-		calHTML, err := p.fetchCalendarHTML(ctx, client, spec, tid)
+		bounds, err := p.fetchCalendarBounds(ctx, client, spec, tid)
 		if err != nil {
-			if apiErr, ok := err.(*model.APIError); ok && apiErr.HTTPStatus == http.StatusUnauthorized {
+			if isUnauthorizedErr(err) {
 				return "", 0, err
 			}
 			continue
 		}
-		calDoc, err := html.Parse(strings.NewReader(calHTML))
-		if err != nil {
-			continue
-		}
-		startStr, endStr, maxWk := parser.CalendarBoundsFromDOM(calDoc, spec.DefaultSunday0)
-		if wk, ok := weekOfDateInTerm(targetDate, startStr, endStr, maxWk, spec.DefaultSunday0); ok {
+		if wk, ok := weekOfDateInTerm(targetDate, bounds.StartDate, bounds.EndDate, bounds.MaxWeeks, spec.DefaultSunday0); ok {
 			return tid, wk, nil
 		}
 	}
@@ -1393,7 +1762,7 @@ func secPairOverlaps(label string, reqStart, reqEnd int) bool {
 			return s <= reqEnd && e >= reqStart
 		}
 	}
-	expr := strings.NewReplacer("第", "", "小节", "", "节", "", " ", "", "\t", "").Replace(cleaned)
+	expr := replacerSectionLabel.Replace(cleaned)
 	for _, sec := range parser.ExpandSectionExpr(expr) {
 		if sec >= reqStart && sec <= reqEnd {
 			return true
@@ -1414,14 +1783,13 @@ func (p *Provider) fetchHomeCurrentWeek(ctx context.Context, client *httpclient.
 	if res.Status < 200 || res.Status >= 300 {
 		return 0, 0, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Upstream home week endpoint returned unexpected HTTP status", nil)
 	}
-	body := res.Text()
-	doc, _ := html.Parse(strings.NewReader(body))
-	if isLoginPage(res.URL, doc, body) {
+	doc, _ := html.Parse(bytes.NewReader(res.Bytes))
+	if isLoginPage(res.URL, doc, res.Bytes) {
 		return 0, 0, model.NewAPIError(http.StatusUnauthorized, "SESSION_EXPIRED", "Upstream school session expired", nil)
 	}
-	if m := reShowWeek.FindStringSubmatch(body); len(m) == 3 {
-		cw, _ := strconv.Atoi(m[1])
-		tw, _ := strconv.Atoi(m[2])
+	if m := reShowWeek.FindSubmatch(res.Bytes); len(m) == 3 {
+		cw, _ := strconv.Atoi(string(m[1]))
+		tw, _ := strconv.Atoi(string(m[2]))
 		return cw, tw, nil
 	}
 	return 0, 0, nil
@@ -1503,8 +1871,8 @@ func isNoDataText(txt string) bool {
 }
 
 func isUnauthorizedErr(err error) bool {
-	apiErr, ok := err.(*model.APIError)
-	return ok && apiErr.HTTPStatus == http.StatusUnauthorized
+	var apiErr *model.APIError
+	return errors.As(err, &apiErr) && apiErr.HTTPStatus == http.StatusUnauthorized
 }
 
 func extractSelectNamedOptions(doc *html.Node, selectID string) []model.NamedOption {
@@ -1531,10 +1899,17 @@ func computePassStatus(score, gpa string) string {
 	if trimmed == "" {
 		return ""
 	}
+	if strings.Contains(trimmed, "请评教") || strings.Contains(trimmed, "未评教") {
+		return "请评教"
+	}
+	if strings.Contains(trimmed, "缓考") || strings.Contains(trimmed, "审核中") ||
+		strings.Contains(trimmed, "待审核") || strings.Contains(trimmed, "未录入") ||
+		strings.Contains(trimmed, "未出") {
+		return trimmed
+	}
 	if strings.Contains(trimmed, "不及格") || strings.Contains(trimmed, "不合格") || strings.Contains(trimmed, "不通过") ||
 		strings.Contains(trimmed, "缺考") || strings.Contains(trimmed, "作弊") || strings.Contains(trimmed, "违纪") ||
-		strings.Contains(trimmed, "旷考") || strings.Contains(trimmed, "缓考") || strings.Contains(trimmed, "取消") ||
-		strings.Contains(trimmed, "审核中") || strings.Contains(trimmed, "待审核") || strings.Contains(trimmed, "未录入") ||
+		strings.Contains(trimmed, "旷考") || strings.Contains(trimmed, "取消") ||
 		strings.EqualFold(trimmed, "F") {
 		return "不及格"
 	}
@@ -1562,9 +1937,9 @@ func formatCleanFloat(v float64) string {
 	return s
 }
 
-func firstSubmatch(re *regexp.Regexp, s string) string {
-	if m := re.FindStringSubmatch(s); len(m) == 2 {
-		return strings.TrimSpace(m[1])
+func firstSubmatchBytes(re *regexp.Regexp, raw []byte) string {
+	if m := re.FindSubmatch(raw); len(m) == 2 {
+		return strings.TrimSpace(string(m[1]))
 	}
 	return ""
 }

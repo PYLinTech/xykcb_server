@@ -1,10 +1,12 @@
 package qznjwhd
 
 import (
+	"bytes"
 	"context"
 	"crypto/aes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -16,6 +18,7 @@ import (
 	"time"
 
 	"xykcb-server/internal/auth"
+	"xykcb-server/internal/cache"
 	"xykcb-server/internal/config"
 	"xykcb-server/internal/httpclient"
 	"xykcb-server/internal/model"
@@ -24,8 +27,13 @@ import (
 
 const (
 	// Captured from official frontend chunk 1 (xJsL / g="qzkj1kjghd=876&*").
-	loginAESKey        = "qzkj1kjghd=876&*"
-	maxConcurrentTerms = 4
+	loginAESKey            = "qzkj1kjghd=876&*"
+	maxConcurrentTerms     = 4
+	maxConcurrentBuildings = 6
+
+	termMetaTTL      = 15 * time.Minute
+	staticOptionsTTL = 30 * time.Minute
+	termBoundsTTL    = 6 * time.Hour
 )
 
 var reClockTime = regexp.MustCompile(`\b(\d{2}:\d{2})\b`)
@@ -62,14 +70,60 @@ func (f *flexString) UnmarshalJSON(data []byte) error {
 	return fmt.Errorf("cannot unmarshal %s into flexString", trimmed)
 }
 
+type termDateRange struct {
+	StartDate string
+	EndDate   string
+}
+
 // Provider implements the Qiangzhi mobile H5 JSON API (/njwhd) observed on jw.hnit.edu.cn/dist/#/.
 type Provider struct {
-	codec *auth.Codec
+	codec                *auth.Codec
+	clientMu             sync.RWMutex
+	clients              map[string]*httpclient.Client
+	strCache             *cache.TTLCache[string]
+	twCache              *cache.TTLCache[teachingWeekInfo]
+	optCache             *cache.TTLCache[[]model.NamedOption]
+	dateBoundsCache      *cache.TTLCache[termDateRange]
+	idleRequiresBuilding sync.Map
 }
 
 // New creates a qznjwhd provider instance.
 func New(codec *auth.Codec) *Provider {
-	return &Provider{codec: codec}
+	return &Provider{
+		codec:           codec,
+		clients:         make(map[string]*httpclient.Client),
+		strCache:        cache.New[string](256),
+		twCache:         cache.New[teachingWeekInfo](128),
+		optCache:        cache.New[[]model.NamedOption](64),
+		dateBoundsCache: cache.New[termDateRange](128),
+	}
+}
+
+func (p *Provider) statelessClient(baseURL string) (*httpclient.Client, error) {
+	key := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	p.clientMu.RLock()
+	if p.clients != nil {
+		if c, ok := p.clients[key]; ok {
+			p.clientMu.RUnlock()
+			return c, nil
+		}
+	}
+	p.clientMu.RUnlock()
+
+	p.clientMu.Lock()
+	defer p.clientMu.Unlock()
+	if p.clients == nil {
+		p.clients = make(map[string]*httpclient.Client)
+	}
+	if c, ok := p.clients[key]; ok {
+		return c, nil
+	}
+	c, err := httpclient.NewStateless(baseURL)
+	if err != nil {
+		return nil, err
+	}
+	p.clients[key] = c
+	return c, nil
 }
 
 // EncryptPassword reproduces the official frontend encryption:
@@ -103,7 +157,7 @@ func (p *Provider) FetchCaptcha(_ context.Context, _ config.SchoolSpec) (model.C
 }
 
 func (p *Provider) Login(ctx context.Context, spec config.SchoolSpec, req model.LoginRequest) (auth.SessionClaims, *model.UserProfile, error) {
-	client, err := httpclient.New(spec.BaseURL)
+	client, err := p.statelessClient(spec.BaseURL)
 	if err != nil {
 		return auth.SessionClaims{}, nil, err
 	}
@@ -124,12 +178,8 @@ func (p *Provider) Login(ctx context.Context, spec config.SchoolSpec, req model.
 	}
 
 	var loginEnv struct {
-		Code         flexString `json:"code"`
-		ErrorCode    flexString `json:"errorCode"`
-		Msg          string     `json:"Msg"`
-		MsgLower     string     `json:"msg"`
-		ErrorMessage string     `json:"errorMessage"`
-		Data         struct {
+		envelopeMeta
+		Data struct {
 			Token    string     `json:"token"`
 			UserType flexString `json:"userType"`
 			Name     string     `json:"name"`
@@ -140,7 +190,7 @@ func (p *Provider) Login(ctx context.Context, spec config.SchoolSpec, req model.
 		return auth.SessionClaims{}, nil, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Invalid login JSON from upstream", err)
 	}
 
-	msg := firstNonEmpty(loginEnv.Msg, loginEnv.MsgLower, loginEnv.ErrorMessage)
+	msg := firstNonEmpty(loginEnv.Msg, loginEnv.MsgLower, loginEnv.Message, loginEnv.ErrorMessage)
 	if string(loginEnv.Code) != "1" || string(loginEnv.ErrorCode) == "fail" || loginEnv.Data.Token == "" {
 		if strings.Contains(msg, "锁定") || strings.Contains(msg, "禁用") {
 			return auth.SessionClaims{}, nil, model.NewAPIError(http.StatusForbidden, "ACCOUNT_LOCKED", msg, nil)
@@ -161,14 +211,16 @@ func (p *Provider) Login(ctx context.Context, spec config.SchoolSpec, req model.
 		StudentID: req.Account,
 		Name:      firstNonEmpty(loginEnv.Data.Name, loginEnv.Data.UserName),
 	}
-	if fetched, err := p.fetchProfileWithClient(ctx, client, spec, claims); err == nil {
-		profile = &fetched
+	if !req.SkipProfile {
+		if fetched, err := p.fetchProfileWithClient(ctx, client, spec, claims); err == nil {
+			profile = &fetched
+		}
 	}
 	return claims, profile, nil
 }
 
 func (p *Provider) FetchProfile(ctx context.Context, spec config.SchoolSpec, claims auth.SessionClaims) (model.UserProfile, error) {
-	client, err := httpclient.New(spec.BaseURL)
+	client, err := p.statelessClient(spec.BaseURL)
 	if err != nil {
 		return model.UserProfile{}, err
 	}
@@ -181,23 +233,23 @@ func (p *Provider) fetchProfileWithClient(ctx context.Context, client *httpclien
 		return model.UserProfile{}, err
 	}
 	var env struct {
-		Code flexString `json:"code"`
-		Msg  string     `json:"Msg"`
+		envelopeMeta
 		Data []struct {
 			School    string `json:"school"`
 			Academy   string `json:"academy"`
+			MajorName string `json:"majorName"`
+			Major     string `json:"major"`
 			ClassName string `json:"className"`
-			InGrade   string `json:"inGrade"`
 			Name      string `json:"name"`
 			DateBirth string `json:"dateBirth"`
 			Gender    string `json:"gender"`
 			StudentID string `json:"studentID"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(raw, &env); err != nil {
-		return model.UserProfile{}, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Invalid profile response", err)
+	if err := decodeAPIResponse(raw, &env, "Invalid profile response"); err != nil {
+		return model.UserProfile{}, err
 	}
-	if err := checkEnvelopeError(string(env.Code), "", env.Msg); err != nil {
+	if err := env.checkError(); err != nil {
 		return model.UserProfile{}, err
 	}
 	if len(env.Data) == 0 {
@@ -210,21 +262,24 @@ func (p *Provider) fetchProfileWithClient(ctx context.Context, client *httpclien
 		Name:      d.Name,
 		Gender:    d.Gender,
 		Academy:   d.Academy,
+		Major:     firstNonEmpty(d.MajorName, d.Major),
 		ClassName: d.ClassName,
-		Grade:     d.InGrade,
 		BirthDate: d.DateBirth,
 	}, nil
 }
 
 func (p *Provider) FetchTerms(ctx context.Context, spec config.SchoolSpec, claims auth.SessionClaims) (model.TermsResponse, error) {
-	client, err := httpclient.New(spec.BaseURL)
+	client, err := p.statelessClient(spec.BaseURL)
 	if err != nil {
 		return model.TermsResponse{}, err
 	}
-	return p.fetchTermsWithClient(ctx, client, claims.UpstreamToken)
+	return p.fetchTermsWithClient(ctx, client, spec.BaseURL, claims.UpstreamToken)
 }
 
-func (p *Provider) fetchTermsWithClient(ctx context.Context, client *httpclient.Client, token string) (model.TermsResponse, error) {
+func (p *Provider) fetchTermsWithClient(ctx context.Context, client *httpclient.Client, baseURL, token string) (model.TermsResponse, error) {
+	subCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	var (
 		terms   []model.TermMeta
 		currID  string
@@ -235,20 +290,45 @@ func (p *Provider) fetchTermsWithClient(ctx context.Context, client *httpclient.
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		terms, termsEr = p.fetchTermList(ctx, client, token)
+		terms, termsEr = p.fetchTermList(subCtx, client, token)
+		if termsEr != nil {
+			cancel()
+		}
 	}()
 	go func() {
 		defer wg.Done()
-		currID, currEr = p.fetchCurrentTermID(ctx, client, token)
+		currID, currEr = p.fetchCurrentTermID(subCtx, client, baseURL, token)
+		if isUnauthorizedErr(currEr) {
+			cancel()
+		}
 	}()
 	wg.Wait()
 
+	if isUnauthorizedErr(currEr) {
+		return model.TermsResponse{}, currEr
+	}
 	if termsEr != nil {
 		return model.TermsResponse{}, termsEr
 	}
-	if currEr != nil {
-		if apiErr, ok := currEr.(*model.APIError); ok && apiErr.HTTPStatus == http.StatusUnauthorized {
-			return model.TermsResponse{}, currEr
+	baseKey := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if currEr == nil && len(terms) > 0 && !cache.IsForceRefresh(ctx) {
+		inTerms := false
+		for _, t := range terms {
+			if t.TermID == currID {
+				inTerms = true
+				break
+			}
+		}
+		if !inTerms || (currID != "" && config.SemesterSortKey(terms[0].TermID) > config.SemesterSortKey(currID)) {
+			p.strCache.Delete("curTerm|" + baseKey)
+			if freshID, fErr := p.fetchCurrentTermID(cache.WithForceRefresh(ctx), client, baseURL, token); fErr == nil && freshID != "" {
+				currID = freshID
+			} else if fErr != nil {
+				var apiErr *model.APIError
+				if errors.As(fErr, &apiErr) && apiErr.HTTPStatus == http.StatusUnauthorized {
+					return model.TermsResponse{}, fErr
+				}
+			}
 		}
 	}
 	if currEr == nil && currID != "" {
@@ -282,24 +362,33 @@ func (p *Provider) fetchTermList(ctx context.Context, client *httpclient.Client,
 	if err != nil {
 		return nil, err
 	}
+	trimmed := bytes.TrimSpace(raw)
 	// Official /getXnxqList returns a bare array in newTable chunk; also tolerate wrapped {code,data}.
-	var direct []rawXnxq
-	if err := json.Unmarshal(raw, &direct); err == nil && len(direct) > 0 {
-		return normalizeTermMetas(direct), nil
-	}
-	var env struct {
-		Code      flexString `json:"code"`
-		ErrorCode flexString `json:"errorCode"`
-		Msg       string     `json:"Msg"`
-		Data      []rawXnxq  `json:"data"`
-	}
-	if err := json.Unmarshal(raw, &env); err == nil {
-		if err := checkEnvelopeError(string(env.Code), string(env.ErrorCode), env.Msg); err != nil {
-			return nil, err
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		var direct []rawXnxq
+		if err := json.Unmarshal(trimmed, &direct); err == nil && len(direct) > 0 {
+			return normalizeTermMetas(direct), nil
 		}
-		if len(env.Data) > 0 {
-			return normalizeTermMetas(env.Data), nil
+	} else {
+		var env struct {
+			envelopeMeta
+			Data []rawXnxq `json:"data"`
 		}
+		if err := decodeAPIResponse(trimmed, &env, "Invalid term list response"); err != nil {
+			if isUnauthorizedErr(err) {
+				return nil, err
+			}
+		} else {
+			if err := env.checkError(); err != nil {
+				return nil, err
+			}
+			if len(env.Data) > 0 {
+				return normalizeTermMetas(env.Data), nil
+			}
+		}
+	}
+	if ctx.Err() != nil {
+		return nil, classifyContextErr(ctx.Err())
 	}
 	// Fallback to /semesterList if /getXnxqList returned an empty list.
 	return p.fetchSemesterList(ctx, client, token)
@@ -311,18 +400,16 @@ func (p *Provider) fetchSemesterList(ctx context.Context, client *httpclient.Cli
 		return nil, err
 	}
 	var env struct {
-		Code      flexString `json:"code"`
-		ErrorCode flexString `json:"errorCode"`
-		Msg       string     `json:"Msg"`
-		Data      []struct {
+		envelopeMeta
+		Data []struct {
 			SemesterID   string `json:"semesterId"`
 			SemesterName string `json:"semesterName"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(raw, &env); err != nil {
-		return nil, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Invalid semester list response", err)
+	if err := decodeAPIResponse(raw, &env, "Invalid semester list response"); err != nil {
+		return nil, err
 	}
-	if err := checkEnvelopeError(string(env.Code), string(env.ErrorCode), env.Msg); err != nil {
+	if err := env.checkError(); err != nil {
 		return nil, err
 	}
 	out := make([]model.TermMeta, 0, len(env.Data))
@@ -344,62 +431,87 @@ func (p *Provider) fetchSemesterList(ctx context.Context, client *httpclient.Cli
 	return out, nil
 }
 
-func (p *Provider) fetchCurrentTermID(ctx context.Context, client *httpclient.Client, token string) (string, error) {
-	raw, err := p.postAPI(ctx, client, token, "/currentTerm", nil)
-	if err != nil {
-		return "", err
-	}
-	var env struct {
-		Code      flexString `json:"code"`
-		ErrorCode flexString `json:"errorCode"`
-		Msg       string     `json:"Msg"`
-		Data      []struct {
-			SemesterID string `json:"semesterId"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(raw, &env); err != nil {
-		return "", err
-	}
-	if err := checkEnvelopeError(string(env.Code), string(env.ErrorCode), env.Msg); err != nil {
-		return "", err
-	}
-	if len(env.Data) == 0 {
-		return "", nil
-	}
-	return strings.TrimSpace(env.Data[0].SemesterID), nil
+func (p *Provider) fetchCurrentTermID(ctx context.Context, client *httpclient.Client, baseURL, token string) (string, error) {
+	key := "curTerm|" + strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	return p.strCache.GetOrFetch(ctx, key, termMetaTTL, func(fetchCtx context.Context) (string, error) {
+		raw, err := p.postAPI(fetchCtx, client, token, "/currentTerm", nil)
+		if err != nil {
+			return "", err
+		}
+		var env struct {
+			envelopeMeta
+			Data []struct {
+				SemesterID string `json:"semesterId"`
+			} `json:"data"`
+		}
+		if err := decodeAPIResponse(raw, &env, "Invalid current term response"); err != nil {
+			return "", err
+		}
+		if err := env.checkError(); err != nil {
+			return "", err
+		}
+		if len(env.Data) == 0 {
+			return "", errors.New("empty current term")
+		}
+		id := strings.TrimSpace(env.Data[0].SemesterID)
+		if id == "" {
+			return "", errors.New("empty current term id")
+		}
+		return id, nil
+	})
 }
 
-func (p *Provider) fetchDefaultTimeModeID(ctx context.Context, client *httpclient.Client, token string) string {
-	raw, err := p.postAPI(ctx, client, token, "/Get_sjkbms", nil)
+func (p *Provider) fetchDefaultTimeModeID(ctx context.Context, client *httpclient.Client, baseURL, token string) string {
+	key := "timeMode|" + strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	modeID, err := p.strCache.GetOrFetch(ctx, key, staticOptionsTTL, func(fetchCtx context.Context) (string, error) {
+		raw, err := p.postAPI(fetchCtx, client, token, "/Get_sjkbms", nil)
+		if err != nil {
+			return "", err
+		}
+		var env struct {
+			envelopeMeta
+			Data []struct {
+				ID        string     `json:"kbjcmsid"`
+				IsDefault flexString `json:"mrms"`
+			} `json:"data"`
+		}
+		if err := decodeAPIResponse(raw, &env, "invalid time mode response"); err != nil {
+			return "", err
+		}
+		if err := env.checkError(); err != nil {
+			return "", err
+		}
+		for _, item := range env.Data {
+			if string(item.IsDefault) == "1" {
+				if id := strings.TrimSpace(item.ID); id != "" {
+					return id, nil
+				}
+			}
+		}
+		if len(env.Data) > 0 {
+			if id := strings.TrimSpace(env.Data[0].ID); id != "" {
+				return id, nil
+			}
+		}
+		return "", errors.New("empty time mode list")
+	})
 	if err != nil {
 		return ""
 	}
-	var env struct {
-		Code flexString `json:"code"`
-		Data []struct {
-			ID        string     `json:"kbjcmsid"`
-			IsDefault flexString `json:"mrms"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(raw, &env); err != nil || string(env.Code) != "1" {
-		return ""
-	}
-	for _, item := range env.Data {
-		if string(item.IsDefault) == "1" {
-			return strings.TrimSpace(item.ID)
-		}
-	}
-	if len(env.Data) > 0 {
-		return strings.TrimSpace(env.Data[0].ID)
-	}
-	return ""
+	return modeID
 }
 
 func (p *Provider) FetchSchedule(ctx context.Context, spec config.SchoolSpec, claims auth.SessionClaims, termID, scope string) (model.ScheduleResponse, error) {
-	client, err := httpclient.New(spec.BaseURL)
+	client, err := p.statelessClient(spec.BaseURL)
 	if err != nil {
 		return model.ScheduleResponse{}, err
 	}
+
+	baseKey := strings.TrimRight(strings.TrimSpace(spec.BaseURL), "/")
+	cachedMode, hadCachedMode := p.strCache.GetWithContext(ctx, "timeMode|"+baseKey)
+
+	metaCtx, cancelMeta := context.WithCancel(ctx)
+	defer cancelMeta()
 
 	var (
 		termsResp model.TermsResponse
@@ -410,11 +522,18 @@ func (p *Provider) FetchSchedule(ctx context.Context, spec config.SchoolSpec, cl
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		termsResp, termsErr = p.fetchTermsWithClient(ctx, client, claims.UpstreamToken)
+		termsResp, termsErr = p.fetchTermsWithClient(metaCtx, client, spec.BaseURL, claims.UpstreamToken)
+		if termsErr != nil {
+			cancelMeta()
+		}
 	}()
 	go func() {
 		defer wg.Done()
-		modeID = p.fetchDefaultTimeModeID(ctx, client, claims.UpstreamToken)
+		if hadCachedMode && cachedMode != "" {
+			modeID = cachedMode
+			return
+		}
+		modeID = p.fetchDefaultTimeModeID(metaCtx, client, spec.BaseURL, claims.UpstreamToken)
 	}()
 	wg.Wait()
 	if termsErr != nil {
@@ -436,40 +555,108 @@ func (p *Provider) FetchSchedule(ctx context.Context, spec config.SchoolSpec, cl
 		termNames[t.TermID] = t.Name
 	}
 
+	isAllScope := strings.EqualFold(strings.TrimSpace(scope), "all")
+
 	type termResult struct {
-		cfg         model.TermConfig
-		courses     []model.CourseItem
-		unscheduled []model.UnscheduledCourse
-		err         error
+		termID         string
+		cfg            model.TermConfig
+		courses        []model.CourseItem
+		unscheduled    []model.UnscheduledCourse
+		hasCustomSlots bool
+		emptyHist      bool
+		err            error
 	}
 	results := make([]termResult, len(targetTermIDs))
 	sem := make(chan struct{}, maxConcurrentTerms)
+	loopCtx, cancelLoop := context.WithCancel(ctx)
+	defer cancelLoop()
+
 	var termWG sync.WaitGroup
 	for idx, tid := range targetTermIDs {
 		termWG.Add(1)
 		go func(i int, targetID string) {
 			defer termWG.Done()
-			sem <- struct{}{}
+			select {
+			case sem <- struct{}{}:
+			case <-loopCtx.Done():
+				results[i] = termResult{termID: targetID, err: classifyContextErr(loopCtx.Err())}
+				return
+			}
 			defer func() { <-sem }()
-			cfg, courses, unsched, err := p.fetchSingleTermSchedule(ctx, client, claims.UpstreamToken, spec, targetID, termNames[targetID], modeID, targetID == termsResp.CurrentTermID)
-			results[i] = termResult{cfg: cfg, courses: courses, unscheduled: unsched, err: err}
+			cfg, courses, unsched, hasCustomSlots, emptyHist, err := p.fetchSingleTermSchedule(
+				loopCtx, client, claims.UpstreamToken, spec, targetID, termNames[targetID], modeID, targetID == termsResp.CurrentTermID, isAllScope,
+			)
+			if err != nil && (isUnauthorizedErr(err) || !isAllScope || len(targetTermIDs) == 1) {
+				cancelLoop()
+			}
+			results[i] = termResult{
+				termID:         targetID,
+				cfg:            cfg,
+				courses:        courses,
+				unscheduled:    unsched,
+				hasCustomSlots: hasCustomSlots,
+				emptyHist:      emptyHist,
+				err:            err,
+			}
 		}(idx, tid)
 	}
 	termWG.Wait()
+
+	// Check for auth failure across all goroutines first so sibling context cancellation cannot mask 401.
+	for _, res := range results {
+		if isUnauthorizedErr(res.err) {
+			return model.ScheduleResponse{}, res.err
+		}
+	}
+
+	// If cached time mode produced an empty current-term schedule without JCDataList, refresh modeID once.
+	if hadCachedMode && cachedMode != "" && !cache.IsForceRefresh(ctx) {
+		for idx, res := range results {
+			isCur := res.termID == termsResp.CurrentTermID || len(results) == 1
+			if !isCur || res.err != nil {
+				continue
+			}
+			if len(res.courses) == 0 && len(res.unscheduled) == 0 && !res.hasCustomSlots {
+				p.strCache.Delete("timeMode|" + baseKey)
+				forceCtx := cache.WithForceRefresh(ctx)
+				freshMode := p.fetchDefaultTimeModeID(forceCtx, client, spec.BaseURL, claims.UpstreamToken)
+				if freshMode != "" && freshMode != modeID {
+					modeID = freshMode
+					cfg, courses, unsched, hasCustomSlots, emptyHist, rErr := p.fetchSingleTermSchedule(
+						forceCtx, client, claims.UpstreamToken, spec, res.termID, termNames[res.termID], modeID, res.termID == termsResp.CurrentTermID, isAllScope,
+					)
+					results[idx] = termResult{
+						termID:         res.termID,
+						cfg:            cfg,
+						courses:        courses,
+						unscheduled:    unsched,
+						hasCustomSlots: hasCustomSlots,
+						emptyHist:      emptyHist,
+						err:            rErr,
+					}
+				}
+			}
+			break
+		}
+	}
 
 	allTerms := make([]model.TermConfig, 0, len(targetTermIDs))
 	allCourses := make([]model.CourseItem, 0)
 	allUnscheduled := make([]model.UnscheduledCourse, 0)
 	for _, res := range results {
 		if res.err != nil {
-			if scope == "all" && len(targetTermIDs) > 1 {
+			if isAllScope && len(targetTermIDs) > 1 {
 				// Ignore historical terms that fail to yield data when scanning all terms unless auth failed.
-				if apiErr, ok := res.err.(*model.APIError); ok && apiErr.HTTPStatus == http.StatusUnauthorized {
+				var apiErr *model.APIError
+				if errors.As(res.err, &apiErr) && apiErr.HTTPStatus == http.StatusUnauthorized {
 					return model.ScheduleResponse{}, res.err
 				}
 				continue
 			}
 			return model.ScheduleResponse{}, res.err
+		}
+		if res.emptyHist {
+			continue
 		}
 		allTerms = append(allTerms, res.cfg)
 		allCourses = append(allCourses, res.courses...)
@@ -501,47 +688,54 @@ type teachingWeekInfo struct {
 	CurrentWeek int
 }
 
-func (p *Provider) fetchTeachingWeekInfo(ctx context.Context, client *httpclient.Client, token, termID string) teachingWeekInfo {
-	q := url.Values{}
-	if termID != "" {
-		q.Set("semester", termID)
-	}
-	raw, err := p.postAPI(ctx, client, token, "/teachingWeek", q)
-	if err != nil {
-		return teachingWeekInfo{}
-	}
-	var env struct {
-		Code      flexString `json:"code"`
-		IsNowWeek flexString `json:"isNowWeek"`
-		NowWeek   flexString `json:"nowWeek"`
-		Data      []struct {
-			Week flexString `json:"week"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(raw, &env); err != nil || string(env.Code) != "1" {
-		return teachingWeekInfo{}
-	}
-	info := teachingWeekInfo{}
-	if string(env.IsNowWeek) == "1" {
-		info.CurrentWeek = parsePositiveInt(string(env.NowWeek))
-	}
-	for i, w := range env.Data {
-		wStr := strings.TrimSpace(string(w.Week))
-		if i == 0 && wStr != "" {
-			info.FirstWeek = wStr
+func (p *Provider) fetchTeachingWeekInfo(ctx context.Context, client *httpclient.Client, baseURL, token, termID string) (teachingWeekInfo, error) {
+	key := "tw|" + strings.TrimRight(strings.TrimSpace(baseURL), "/") + "|" + termID
+	ttl := cache.UntilNextShanghaiMidnight(time.Now(), termMetaTTL)
+	return p.twCache.GetOrFetch(ctx, key, ttl, func(fetchCtx context.Context) (teachingWeekInfo, error) {
+		q := url.Values{}
+		if termID != "" {
+			q.Set("semester", termID)
 		}
-		if n := parsePositiveInt(wStr); n > info.MaxWeek {
-			info.MaxWeek = n
+		raw, err := p.postAPI(fetchCtx, client, token, "/teachingWeek", q)
+		if err != nil {
+			return teachingWeekInfo{}, err
 		}
-	}
-	return info
+		var env struct {
+			envelopeMeta
+			IsNowWeek flexString `json:"isNowWeek"`
+			NowWeek   flexString `json:"nowWeek"`
+			Data      []struct {
+				Week flexString `json:"week"`
+			} `json:"data"`
+		}
+		if err := decodeAPIResponse(raw, &env, "invalid teachingWeek response"); err != nil {
+			return teachingWeekInfo{}, err
+		}
+		if err := env.checkError(); err != nil {
+			return teachingWeekInfo{}, err
+		}
+		res := teachingWeekInfo{}
+		if string(env.IsNowWeek) == "1" {
+			res.CurrentWeek = parsePositiveInt(string(env.NowWeek))
+		}
+		for i, w := range env.Data {
+			wStr := strings.TrimSpace(string(w.Week))
+			if i == 0 && wStr != "" {
+				res.FirstWeek = wStr
+			}
+			if n := parsePositiveInt(wStr); n > res.MaxWeek {
+				res.MaxWeek = n
+			}
+		}
+		if res.FirstWeek == "" && res.MaxWeek == 0 && res.CurrentWeek == 0 {
+			return teachingWeekInfo{}, errors.New("empty teachingWeek info")
+		}
+		return res, nil
+	})
 }
 
 type curriculumResponse struct {
-	Code       flexString `json:"code"`
-	ErrorCode  flexString `json:"errorCode"`
-	Msg        string     `json:"Msg"`
-	MsgLower   string     `json:"msg"`
+	envelopeMeta
 	NowWeek    flexString `json:"nowWeek"`
 	JCDataList []struct {
 		DJMC string `json:"DJMC"`
@@ -577,32 +771,72 @@ type curriculumResponse struct {
 	} `json:"data"`
 }
 
-func (p *Provider) fetchSingleTermSchedule(ctx context.Context, client *httpclient.Client, token string, spec config.SchoolSpec, termID, termName, modeID string, isCurrentTerm bool) (model.TermConfig, []model.CourseItem, []model.UnscheduledCourse, error) {
+func (p *Provider) fetchSingleTermSchedule(
+	ctx context.Context,
+	client *httpclient.Client,
+	token string,
+	spec config.SchoolSpec,
+	termID, termName, modeID string,
+	isCurrentTerm, isAllScope bool,
+) (model.TermConfig, []model.CourseItem, []model.UnscheduledCourse, bool, bool, error) {
+	startKey := "startDate|" + strings.TrimRight(strings.TrimSpace(spec.BaseURL), "/") + "|" + termID
+	cachedStart, hasStart := p.strCache.GetWithContext(ctx, startKey)
+
 	var (
 		allResp curriculumResponse
 		wk2Resp curriculumResponse
 		twInfo  teachingWeekInfo
 		allErr  error
 		wk2Err  error
-		wg      sync.WaitGroup
+		twErr   error
 	)
-	wg.Add(3)
-	go func() {
-		defer wg.Done()
-		allResp, allErr = p.fetchCurriculum(ctx, client, token, termID, modeID, "all")
-	}()
-	go func() {
-		defer wg.Done()
-		wk2Resp, wk2Err = p.fetchCurriculum(ctx, client, token, termID, modeID, "2")
-	}()
-	go func() {
-		defer wg.Done()
-		twInfo = p.fetchTeachingWeekInfo(ctx, client, token, termID)
-	}()
-	wg.Wait()
 
-	if allErr != nil {
-		return model.TermConfig{}, nil, nil, allErr
+	isHistoricalAll := !isCurrentTerm && isAllScope
+	if isHistoricalAll {
+		allResp, allErr = p.fetchCurriculum(ctx, client, token, termID, modeID, "all")
+		if allErr != nil {
+			return model.TermConfig{}, nil, nil, false, false, allErr
+		}
+	} else {
+		subCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			allResp, allErr = p.fetchCurriculum(subCtx, client, token, termID, modeID, "all")
+			if allErr != nil {
+				cancel()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			twInfo, twErr = p.fetchTeachingWeekInfo(subCtx, client, spec.BaseURL, token, termID)
+			if isUnauthorizedErr(twErr) {
+				cancel()
+			}
+		}()
+		if !hasStart {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				wk2Resp, wk2Err = p.fetchCurriculum(subCtx, client, token, termID, modeID, "2")
+				if isUnauthorizedErr(wk2Err) {
+					cancel()
+				}
+			}()
+		}
+		wg.Wait()
+		if isUnauthorizedErr(twErr) {
+			return model.TermConfig{}, nil, nil, false, false, twErr
+		}
+		if isUnauthorizedErr(wk2Err) {
+			return model.TermConfig{}, nil, nil, false, false, wk2Err
+		}
+		if allErr != nil {
+			return model.TermConfig{}, nil, nil, false, false, allErr
+		}
 	}
 
 	slots := extractTimeSlots(allResp, spec.TimeSlots)
@@ -689,23 +923,43 @@ func (p *Provider) fetchSingleTermSchedule(ctx context.Context, client *httpclie
 		})
 	}
 
-	startDate := ""
-	if wk2Err == nil {
-		startDate = extractWeekOneMonday(wk2Resp, "2")
+	if isHistoricalAll && len(courses) == 0 && len(unscheduled) == 0 {
+		return model.TermConfig{}, nil, nil, false, true, nil
 	}
-	if startDate == "" && twInfo.FirstWeek != "" && twInfo.FirstWeek != "2" {
-		if firstResp, err := p.fetchCurriculum(ctx, client, token, termID, modeID, twInfo.FirstWeek); err == nil {
-			startDate = extractWeekOneMonday(firstResp, twInfo.FirstWeek)
-		}
-	}
+
+	startDate := cachedStart
 	if startDate == "" {
-		if curResp, err := p.fetchCurriculum(ctx, client, token, termID, modeID, ""); err == nil {
-			startDate = extractWeekOneMonday(curResp, "")
+		if !isHistoricalAll && wk2Err == nil {
+			startDate = extractWeekOneMonday(wk2Resp, "2")
 		}
-	}
-	if startDate == "" {
-		if wk1Resp, err := p.fetchCurriculum(ctx, client, token, termID, modeID, "1"); err == nil {
-			startDate = extractWeekOneMonday(wk1Resp, "1")
+		if startDate == "" {
+			startDate = extractWeekOneMonday(allResp, "")
+		}
+		if isHistoricalAll {
+			if startDate == "" {
+				if resp, err := p.fetchCurriculum(ctx, client, token, termID, modeID, "2"); err == nil {
+					startDate = extractWeekOneMonday(resp, "2")
+				}
+			}
+			if startDate == "" {
+				if resp, err := p.fetchCurriculum(ctx, client, token, termID, modeID, "1"); err == nil {
+					startDate = extractWeekOneMonday(resp, "1")
+				}
+			}
+		} else {
+			if startDate == "" && twInfo.FirstWeek != "" && twInfo.FirstWeek != "2" {
+				if firstResp, err := p.fetchCurriculum(ctx, client, token, termID, modeID, twInfo.FirstWeek); err == nil {
+					startDate = extractWeekOneMonday(firstResp, twInfo.FirstWeek)
+				}
+			}
+			if startDate == "" && twInfo.FirstWeek != "1" {
+				if wk1Resp, err := p.fetchCurriculum(ctx, client, token, termID, modeID, "1"); err == nil {
+					startDate = extractWeekOneMonday(wk1Resp, "1")
+				}
+			}
+		}
+		if startDate != "" {
+			p.strCache.Set(startKey, startDate, termBoundsTTL)
 		}
 	}
 
@@ -733,7 +987,7 @@ func (p *Provider) fetchSingleTermSchedule(ctx context.Context, client *httpclie
 			cfg.CurrentWeek = curWeek
 		}
 	}
-	return cfg, parser.DeduplicateAndSortCourses(courses), unscheduled, nil
+	return cfg, parser.DeduplicateAndSortCourses(courses), unscheduled, len(allResp.JCDataList) > 0, false, nil
 }
 
 func (p *Provider) fetchCurriculum(ctx context.Context, client *httpclient.Client, token, termID, modeID, week string) (curriculumResponse, error) {
@@ -752,10 +1006,10 @@ func (p *Provider) fetchCurriculum(ctx context.Context, client *httpclient.Clien
 		return curriculumResponse{}, err
 	}
 	var resp curriculumResponse
-	if err := json.Unmarshal(raw, &resp); err != nil {
-		return curriculumResponse{}, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Invalid curriculum response", err)
+	if err := decodeAPIResponse(raw, &resp, "Invalid curriculum response"); err != nil {
+		return curriculumResponse{}, err
 	}
-	if err := checkEnvelopeError(string(resp.Code), string(resp.ErrorCode), firstNonEmpty(resp.Msg, resp.MsgLower)); err != nil {
+	if err := resp.checkError(); err != nil {
 		return curriculumResponse{}, err
 	}
 	return resp, nil
@@ -899,7 +1153,7 @@ func extractTimeSlots(resp curriculumResponse, fallback []model.TimeSlot) []mode
 }
 
 func (p *Provider) FetchGrades(ctx context.Context, spec config.SchoolSpec, claims auth.SessionClaims, termID, mode string) (model.GradesResponse, error) {
-	client, err := httpclient.New(spec.BaseURL)
+	client, err := p.statelessClient(spec.BaseURL)
 	if err != nil {
 		return model.GradesResponse{}, err
 	}
@@ -909,6 +1163,9 @@ func (p *Provider) FetchGrades(ctx context.Context, spec config.SchoolSpec, clai
 		queryType = "1"
 		normalizedMode = "best"
 	}
+
+	subCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
 	var (
 		terms []model.TermMeta
@@ -920,17 +1177,26 @@ func (p *Provider) FetchGrades(ctx context.Context, spec config.SchoolSpec, clai
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		terms, tErr = p.fetchSemesterList(ctx, client, claims.UpstreamToken)
+		terms, tErr = p.fetchSemesterList(subCtx, client, claims.UpstreamToken)
+		if tErr != nil {
+			cancel()
+		}
 	}()
 	go func() {
 		defer wg.Done()
 		q := url.Values{}
 		q.Set("semester", termID)
 		q.Set("type", queryType)
-		gRaw, gErr = p.postAPI(ctx, client, claims.UpstreamToken, "/student/termGPA", q)
+		gRaw, gErr = p.postAPI(subCtx, client, claims.UpstreamToken, "/student/termGPA", q)
+		if gErr != nil {
+			cancel()
+		}
 	}()
 	wg.Wait()
 
+	if isUnauthorizedErr(gErr) {
+		return model.GradesResponse{}, gErr
+	}
 	if tErr != nil {
 		return model.GradesResponse{}, tErr
 	}
@@ -939,39 +1205,35 @@ func (p *Provider) FetchGrades(ctx context.Context, spec config.SchoolSpec, clai
 	}
 
 	var env struct {
-		Code      flexString `json:"code"`
-		ErrorCode flexString `json:"errorCode"`
-		Msg       string     `json:"Msg"`
-		MsgLower  string     `json:"msg"`
-		Data      []struct {
+		envelopeMeta
+		Data []struct {
 			Name             string     `json:"name"`
 			StudentID        string     `json:"studentID"`
-			InGrade          string     `json:"inGrade"`
 			AvgGPA           flexString `json:"pjxfjd"`
 			AvgScore         flexString `json:"pjcj"`
 			TotalCredits     flexString `json:"yxzxf"`
 			TotalGradePoints flexString `json:"zxfjd"`
 			Achievement      []struct {
-				CourseCode   string `json:"kcbh"`
-				CourseName   string `json:"courseName"`
-				TermID       string `json:"kkxq"`
-				Credit       any    `json:"credit"`
-				Fraction     any    `json:"fraction"`
-				JD           any    `json:"jd"`
-				GradeLevel   string `json:"cjdj"`
-				ScoreFlag    string `json:"cjbs"`
-				ExamName     string `json:"examName"`
-				ExamNature   string `json:"examinationNature"`
-				CourseAttr   string `json:"curriculumAttributes"`
-				CourseNature string `json:"courseNature"`
-				PassStatus   string `json:"sfjg"`
+				CourseCode   string     `json:"kcbh"`
+				CourseName   string     `json:"courseName"`
+				TermID       string     `json:"kkxq"`
+				Credit       flexString `json:"credit"`
+				Fraction     flexString `json:"fraction"`
+				JD           flexString `json:"jd"`
+				GradeLevel   string     `json:"cjdj"`
+				ScoreFlag    string     `json:"cjbs"`
+				ExamName     string     `json:"examName"`
+				ExamNature   string     `json:"examinationNature"`
+				CourseAttr   string     `json:"curriculumAttributes"`
+				CourseNature string     `json:"courseNature"`
+				PassStatus   string     `json:"sfjg"`
 			} `json:"achievement"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(gRaw, &env); err != nil {
-		return model.GradesResponse{}, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Invalid grades response", err)
+	if err := decodeAPIResponse(gRaw, &env, "Invalid grades response"); err != nil {
+		return model.GradesResponse{}, err
 	}
-	if err := checkEnvelopeError(string(env.Code), string(env.ErrorCode), firstNonEmpty(env.Msg, env.MsgLower)); err != nil {
+	if err := env.checkError(); err != nil {
 		return model.GradesResponse{}, err
 	}
 
@@ -989,7 +1251,6 @@ func (p *Provider) FetchGrades(ctx context.Context, spec config.SchoolSpec, clai
 		d := env.Data[0]
 		resp.Name = d.Name
 		resp.StudentID = firstNonEmpty(d.StudentID, claims.Account)
-		resp.Grade = d.InGrade
 		resp.AvgGPA = string(d.AvgGPA)
 		resp.AvgScore = string(d.AvgScore)
 		resp.TotalCredits = string(d.TotalCredits)
@@ -999,9 +1260,9 @@ func (p *Provider) FetchGrades(ctx context.Context, spec config.SchoolSpec, clai
 				CourseCode:   a.CourseCode,
 				CourseName:   a.CourseName,
 				TermID:       a.TermID,
-				Credit:       anyToString(a.Credit),
-				Score:        anyToString(a.Fraction),
-				GPA:          anyToString(a.JD),
+				Credit:       string(a.Credit),
+				Score:        string(a.Fraction),
+				GPA:          string(a.JD),
 				GradeLevel:   a.GradeLevel,
 				ScoreFlag:    a.ScoreFlag,
 				ExamMethod:   a.ExamName,
@@ -1016,7 +1277,7 @@ func (p *Provider) FetchGrades(ctx context.Context, spec config.SchoolSpec, clai
 }
 
 func (p *Provider) FetchExams(ctx context.Context, spec config.SchoolSpec, claims auth.SessionClaims, termID, query string) (model.ExamsResponse, error) {
-	client, err := httpclient.New(spec.BaseURL)
+	client, err := p.statelessClient(spec.BaseURL)
 	if err != nil {
 		return model.ExamsResponse{}, err
 	}
@@ -1028,20 +1289,18 @@ func (p *Provider) FetchExams(ctx context.Context, spec config.SchoolSpec, claim
 		return model.ExamsResponse{}, err
 	}
 	var env struct {
-		Code      flexString `json:"code"`
-		ErrorCode flexString `json:"errorCode"`
-		Msg       string     `json:"Msg"`
-		Data      []struct {
+		envelopeMeta
+		Data []struct {
 			CourseCode string `json:"courseNumber"`
 			CourseName string `json:"courseName"`
 			Place      string `json:"examinationPlace"`
 			Time       string `json:"time"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(raw, &env); err != nil {
-		return model.ExamsResponse{}, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Invalid exam arrangement response", err)
+	if err := decodeAPIResponse(raw, &env, "Invalid exam arrangement response"); err != nil {
+		return model.ExamsResponse{}, err
 	}
-	if err := checkEnvelopeError(string(env.Code), string(env.ErrorCode), env.Msg); err != nil {
+	if err := env.checkError(); err != nil {
 		return model.ExamsResponse{}, err
 	}
 	items := make([]model.ExamItem, 0, len(env.Data))
@@ -1057,7 +1316,7 @@ func (p *Provider) FetchExams(ctx context.Context, spec config.SchoolSpec, claim
 }
 
 func (p *Provider) FetchSocialGrades(ctx context.Context, spec config.SchoolSpec, claims auth.SessionClaims, query string) (model.SocialGradesResponse, error) {
-	client, err := httpclient.New(spec.BaseURL)
+	client, err := p.statelessClient(spec.BaseURL)
 	if err != nil {
 		return model.SocialGradesResponse{}, err
 	}
@@ -1068,10 +1327,8 @@ func (p *Provider) FetchSocialGrades(ctx context.Context, spec config.SchoolSpec
 		return model.SocialGradesResponse{}, err
 	}
 	var env struct {
-		Code      flexString `json:"code"`
-		ErrorCode flexString `json:"errorCode"`
-		Msg       string     `json:"Msg"`
-		Data      []struct {
+		envelopeMeta
+		Data []struct {
 			ID              string     `json:"skcjid"`
 			CourseName      string     `json:"courseName"`
 			GradeName       string     `json:"socialExaminationGradeName"`
@@ -1082,10 +1339,10 @@ func (p *Provider) FetchSocialGrades(ctx context.Context, spec config.SchoolSpec
 			AdmissionTicket string     `json:"admissionTicketNumber"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(raw, &env); err != nil {
-		return model.SocialGradesResponse{}, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Invalid social test scores response", err)
+	if err := decodeAPIResponse(raw, &env, "Invalid social test scores response"); err != nil {
+		return model.SocialGradesResponse{}, err
 	}
-	if err := checkEnvelopeError(string(env.Code), string(env.ErrorCode), env.Msg); err != nil {
+	if err := env.checkError(); err != nil {
 		return model.SocialGradesResponse{}, err
 	}
 	items := make([]model.SocialGradeItem, 0, len(env.Data))
@@ -1104,19 +1361,53 @@ func (p *Provider) FetchSocialGrades(ctx context.Context, spec config.SchoolSpec
 	return model.SocialGradesResponse{Items: items}, nil
 }
 
-func (p *Provider) FetchTrainingPlan(ctx context.Context, spec config.SchoolSpec, claims auth.SessionClaims, source, nature, attr, query string) (model.TrainingPlanResponse, error) {
-	client, err := httpclient.New(spec.BaseURL)
+type rawTrainingPlanItem struct {
+	CourseName   flexString `json:"courseName"`
+	CourseNamePy flexString `json:"kcmc"`
+	CourseCode   flexString `json:"courseCode"`
+	CourseCodePy flexString `json:"kch"`
+	Credit       flexString `json:"credit"`
+	CreditPy     flexString `json:"xf"`
+	TotalHours   flexString `json:"totalHours"`
+	TotalHoursPy flexString `json:"zxs"`
+	OpenSem      flexString `json:"openSemester"`
+	OpenSemPy    flexString `json:"kkxq"`
+	CourseAttr   flexString `json:"courseAttribute"`
+	CourseAttrLb flexString `json:"kclbmc"`
+	CourseAttrPy flexString `json:"kcsx"`
+	CourseNat    flexString `json:"courseNature"`
+	CourseNatPy  flexString `json:"kcxz"`
+	CourseSys    flexString `json:"courseSystem"`
+	CourseSysPy  flexString `json:"kctx"`
+	EvalMode     flexString `json:"evaluationMode"`
+	EvalModePy   flexString `json:"khfs"`
+	Dept         flexString `json:"courseUnits"`
+	DeptPy       flexString `json:"kkdw"`
+	WhetherTest  flexString `json:"whetherTest"`
+	Hours        []struct {
+		Xsflid    flexString `json:"xsflid"`
+		Name      flexString `json:"name"`
+		ClassHour flexString `json:"classHour"`
+	} `json:"classHourClassification"`
+}
+
+func (p *Provider) FetchTrainingPlan(ctx context.Context, spec config.SchoolSpec, claims auth.SessionClaims, source, termID, nature, attr, query string) (model.TrainingPlanResponse, error) {
+	client, err := p.statelessClient(spec.BaseURL)
 	if err != nil {
 		return model.TrainingPlanResponse{}, err
 	}
 	normalizedSource := "guidance"
 	endpoint := "/student/guidanceTeaching"
+	trimmedTerm := strings.TrimSpace(termID)
 	q := url.Values{}
 	q.Set("kcxz", nature)
 	q.Set("kcsx", attr)
 	if strings.EqualFold(strings.TrimSpace(source), "execution") {
 		normalizedSource = "execution"
 		endpoint = "/student/executionPlan"
+		if trimmedTerm != "" {
+			q.Set("semester", trimmedTerm)
+		}
 	} else {
 		q.Set("kcmc", query)
 	}
@@ -1125,65 +1416,70 @@ func (p *Provider) FetchTrainingPlan(ctx context.Context, spec config.SchoolSpec
 		return model.TrainingPlanResponse{}, err
 	}
 	var env struct {
-		Code      flexString       `json:"code"`
-		ErrorCode flexString       `json:"errorCode"`
-		Msg       string           `json:"Msg"`
-		Data      []map[string]any `json:"data"`
+		envelopeMeta
+		Data []rawTrainingPlanItem `json:"data"`
 	}
-	if err := json.Unmarshal(raw, &env); err != nil {
-		return model.TrainingPlanResponse{}, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Invalid training plan response", err)
+	if err := decodeAPIResponse(raw, &env, "Invalid training plan response"); err != nil {
+		return model.TrainingPlanResponse{}, err
 	}
-	if err := checkEnvelopeError(string(env.Code), string(env.ErrorCode), env.Msg); err != nil {
+	if err := env.checkError(); err != nil {
 		return model.TrainingPlanResponse{}, err
 	}
 	queryLower := strings.ToLower(strings.TrimSpace(query))
 	items := make([]model.TrainingPlanItem, 0, len(env.Data))
-	for _, m := range env.Data {
-		name := lookupAny(m, "courseName", "COURSENAME", "kcmc")
-		code := lookupAny(m, "courseCode", "COURSECODE", "kch")
+	for _, d := range env.Data {
+		name := firstNonEmpty(string(d.CourseName), string(d.CourseNamePy))
+		code := firstNonEmpty(string(d.CourseCode), string(d.CourseCodePy))
 		if normalizedSource == "execution" && queryLower != "" &&
 			!strings.Contains(strings.ToLower(name), queryLower) &&
 			!strings.Contains(strings.ToLower(code), queryLower) {
 			continue
 		}
 		var breakdown []model.HourBreakdownItem
-		if rawList, ok := m["classHourClassification"].([]any); ok {
-			for _, elem := range rawList {
-				if row, ok := elem.(map[string]any); ok {
-					breakdown = append(breakdown, model.HourBreakdownItem{
-						Code:  lookupAny(row, "xsflid"),
-						Name:  lookupAny(row, "name"),
-						Hours: lookupAny(row, "classHour"),
-					})
-				}
+		if len(d.Hours) > 0 {
+			breakdown = make([]model.HourBreakdownItem, 0, len(d.Hours))
+			for _, h := range d.Hours {
+				breakdown = append(breakdown, model.HourBreakdownItem{
+					Code:  string(h.Xsflid),
+					Name:  string(h.Name),
+					Hours: string(h.ClassHour),
+				})
 			}
 		}
 		items = append(items, model.TrainingPlanItem{
 			CourseCode:    code,
 			CourseName:    name,
-			Credit:        lookupAny(m, "credit", "CREDIT", "xf"),
-			TotalHours:    lookupAny(m, "totalHours", "TOTALHOURS", "zxs"),
-			OpenSemester:  lookupAny(m, "openSemester", "OPENSEMESTER", "kkxq"),
-			CourseAttr:    lookupAny(m, "courseAttribute", "COURSEATTRIBUTE", "kclbmc", "kcsx"),
-			CourseNature:  lookupAny(m, "courseNature", "COURSENATURE", "kcxz"),
-			CourseSystem:  lookupAny(m, "courseSystem", "COURSESYSTEM", "kctx"),
-			EvalMethod:    lookupAny(m, "evaluationMode", "EVALUATIONMODE", "khfs"),
-			Department:    lookupAny(m, "courseUnits", "COURSEUNITS", "kkdw"),
-			WhetherToTest: lookupAny(m, "whetherTest", "WHETHERTOTEST"),
+			Credit:        firstNonEmpty(string(d.Credit), string(d.CreditPy)),
+			TotalHours:    firstNonEmpty(string(d.TotalHours), string(d.TotalHoursPy)),
+			OpenSemester:  parser.NormalizeOpenSemester(firstNonEmpty(string(d.OpenSem), string(d.OpenSemPy))),
+			CourseAttr:    firstNonEmpty(string(d.CourseAttr), string(d.CourseAttrLb), string(d.CourseAttrPy)),
+			CourseNature:  firstNonEmpty(string(d.CourseNat), string(d.CourseNatPy)),
+			CourseSystem:  firstNonEmpty(string(d.CourseSys), string(d.CourseSysPy)),
+			EvalMethod:    firstNonEmpty(string(d.EvalMode), string(d.EvalModePy)),
+			Department:    firstNonEmpty(string(d.Dept), string(d.DeptPy)),
+			WhetherToTest: string(d.WhetherTest),
 			HourBreakdown: breakdown,
 		})
 	}
-	return model.TrainingPlanResponse{Source: normalizedSource, Items: items}, nil
+	respTermID := ""
+	if normalizedSource == "execution" {
+		respTermID = trimmedTerm
+	}
+	return model.TrainingPlanResponse{Source: normalizedSource, TermID: respTermID, Items: items}, nil
 }
 
 func (p *Provider) FetchTeachingProgress(ctx context.Context, spec config.SchoolSpec, claims auth.SessionClaims, termID string) (model.TeachingProgressResponse, error) {
-	client, err := httpclient.New(spec.BaseURL)
+	client, err := p.statelessClient(spec.BaseURL)
 	if err != nil {
 		return model.TeachingProgressResponse{}, err
 	}
 	targetTerm := strings.TrimSpace(termID)
 	if targetTerm == "" {
-		targetTerm, _ = p.fetchCurrentTermID(ctx, client, claims.UpstreamToken)
+		tID, tErr := p.fetchCurrentTermID(ctx, client, spec.BaseURL, claims.UpstreamToken)
+		if isUnauthorizedErr(tErr) {
+			return model.TeachingProgressResponse{}, tErr
+		}
+		targetTerm = tID
 	}
 	q := url.Values{}
 	if targetTerm != "" {
@@ -1194,19 +1490,17 @@ func (p *Provider) FetchTeachingProgress(ctx context.Context, spec config.School
 		return model.TeachingProgressResponse{}, err
 	}
 	var env struct {
-		Code      flexString `json:"code"`
-		ErrorCode flexString `json:"errorCode"`
-		Msg       string     `json:"Msg"`
-		Data      []struct {
+		envelopeMeta
+		Data []struct {
 			Week         string     `json:"Week"`
 			ProgressName string     `json:"ProgressName"`
 			CurrentZc    flexString `json:"CurrentZc"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(raw, &env); err != nil {
-		return model.TeachingProgressResponse{}, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Invalid teaching progress response", err)
+	if err := decodeAPIResponse(raw, &env, "Invalid teaching progress response"); err != nil {
+		return model.TeachingProgressResponse{}, err
 	}
-	if err := checkEnvelopeError(string(env.Code), string(env.ErrorCode), env.Msg); err != nil {
+	if err := env.checkError(); err != nil {
 		return model.TeachingProgressResponse{}, err
 	}
 	items := make([]model.TeachingProgressItem, 0, len(env.Data))
@@ -1221,7 +1515,7 @@ func (p *Provider) FetchTeachingProgress(ctx context.Context, spec config.School
 }
 
 func (p *Provider) FetchAcademicWarnings(ctx context.Context, spec config.SchoolSpec, claims auth.SessionClaims) (model.AcademicWarningsResponse, error) {
-	client, err := httpclient.New(spec.BaseURL)
+	client, err := p.statelessClient(spec.BaseURL)
 	if err != nil {
 		return model.AcademicWarningsResponse{}, err
 	}
@@ -1230,10 +1524,8 @@ func (p *Provider) FetchAcademicWarnings(ctx context.Context, spec config.School
 		return model.AcademicWarningsResponse{}, err
 	}
 	var env struct {
-		Code      flexString `json:"code"`
-		ErrorCode flexString `json:"errorCode"`
-		Msg       string     `json:"Msg"`
-		Current   struct {
+		envelopeMeta
+		Current struct {
 			TermID string `json:"xnxq01id"`
 		} `json:"dqxnxqdata"`
 		Data []struct {
@@ -1244,10 +1536,10 @@ func (p *Provider) FetchAcademicWarnings(ctx context.Context, spec config.School
 			ResultName  string `json:"resultName"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(raw, &env); err != nil {
-		return model.AcademicWarningsResponse{}, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Invalid academic warnings response", err)
+	if err := decodeAPIResponse(raw, &env, "Invalid academic warnings response"); err != nil {
+		return model.AcademicWarningsResponse{}, err
 	}
-	if err := checkEnvelopeError(string(env.Code), string(env.ErrorCode), env.Msg); err != nil {
+	if err := env.checkError(); err != nil {
 		return model.AcademicWarningsResponse{}, err
 	}
 	items := make([]model.AcademicWarningItem, 0, len(env.Data))
@@ -1264,13 +1556,17 @@ func (p *Provider) FetchAcademicWarnings(ctx context.Context, spec config.School
 }
 
 func (p *Provider) FetchTextbooks(ctx context.Context, spec config.SchoolSpec, claims auth.SessionClaims, termID, query, course string) (model.TextbooksResponse, error) {
-	client, err := httpclient.New(spec.BaseURL)
+	client, err := p.statelessClient(spec.BaseURL)
 	if err != nil {
 		return model.TextbooksResponse{}, err
 	}
 	targetTerm := strings.TrimSpace(termID)
 	if targetTerm == "" {
-		targetTerm, _ = p.fetchCurrentTermID(ctx, client, claims.UpstreamToken)
+		tID, tErr := p.fetchCurrentTermID(ctx, client, spec.BaseURL, claims.UpstreamToken)
+		if isUnauthorizedErr(tErr) {
+			return model.TextbooksResponse{}, tErr
+		}
+		targetTerm = tID
 	}
 	q := url.Values{}
 	q.Set("semester", targetTerm)
@@ -1281,10 +1577,8 @@ func (p *Provider) FetchTextbooks(ctx context.Context, spec config.SchoolSpec, c
 		return model.TextbooksResponse{}, err
 	}
 	var env struct {
-		Code      flexString `json:"code"`
-		ErrorCode flexString `json:"errorCode"`
-		Msg       string     `json:"Msg"`
-		Data      []struct {
+		envelopeMeta
+		Data []struct {
 			CourseName   string     `json:"courseName"`
 			CourseNature string     `json:"courseNature"`
 			TextbookName string     `json:"teachingMaterialName"`
@@ -1295,10 +1589,10 @@ func (p *Provider) FetchTextbooks(ctx context.Context, spec config.SchoolSpec, c
 			UnitPrice    flexString `json:"unitPrice"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(raw, &env); err != nil {
-		return model.TextbooksResponse{}, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Invalid textbooks response", err)
+	if err := decodeAPIResponse(raw, &env, "Invalid textbooks response"); err != nil {
+		return model.TextbooksResponse{}, err
 	}
-	if err := checkEnvelopeError(string(env.Code), string(env.ErrorCode), env.Msg); err != nil {
+	if err := env.checkError(); err != nil {
 		return model.TextbooksResponse{}, err
 	}
 	items := make([]model.TextbookItem, 0, len(env.Data))
@@ -1317,209 +1611,305 @@ func (p *Provider) FetchTextbooks(ctx context.Context, spec config.SchoolSpec, c
 	return model.TextbooksResponse{TermID: targetTerm, Items: items}, nil
 }
 
-func (p *Provider) FetchClassroomMeta(ctx context.Context, spec config.SchoolSpec, claims auth.SessionClaims, campusID, termID string) (model.ClassroomMetaResponse, error) {
-	client, err := httpclient.New(spec.BaseURL)
-	if err != nil {
-		return model.ClassroomMetaResponse{}, err
-	}
-	var (
-		campuses   []model.NamedOption
-		buildings  []model.NamedOption
-		roomTypes  []model.NamedOption
-		targetTerm = strings.TrimSpace(termID)
-		startDate  string
-		endDate    string
-		campErr    error
-		bldgErr    error
-		rtErr      error
-		dateErr    error
-		wg         sync.WaitGroup
-	)
-	wg.Add(4)
-	go func() {
-		defer wg.Done()
-		raw, err := p.postAPI(ctx, client, claims.UpstreamToken, "/campusList", nil)
+func (p *Provider) fetchCampusOptions(ctx context.Context, client *httpclient.Client, baseKey, token string) ([]model.NamedOption, error) {
+	return p.optCache.GetOrFetch(ctx, "campuses|"+baseKey, staticOptionsTTL, func(fetchCtx context.Context) ([]model.NamedOption, error) {
+		raw, err := p.postAPI(fetchCtx, client, token, "/campusList", nil)
 		if err != nil {
-			campErr = err
-			return
+			return nil, err
 		}
 		var env struct {
-			Code flexString `json:"code"`
-			Msg  string     `json:"Msg"`
+			envelopeMeta
 			Data []struct {
 				ID   string `json:"campusId"`
 				Name string `json:"campusName"`
 			} `json:"data"`
 		}
-		if err := json.Unmarshal(raw, &env); err == nil {
-			if cErr := checkEnvelopeError(string(env.Code), "", env.Msg); cErr != nil {
-				campErr = cErr
-				return
-			}
-			for _, d := range env.Data {
-				campuses = append(campuses, model.NamedOption{ID: d.ID, Name: d.Name})
-			}
+		if err := decodeAPIResponse(raw, &env, "Invalid campusList response"); err != nil {
+			return nil, err
 		}
-	}()
-	go func() {
-		defer wg.Done()
+		if cErr := env.checkError(); cErr != nil {
+			return nil, cErr
+		}
+		if len(env.Data) == 0 {
+			return nil, errors.New("empty campusList")
+		}
+		out := make([]model.NamedOption, 0, len(env.Data))
+		for _, d := range env.Data {
+			out = append(out, model.NamedOption{ID: d.ID, Name: d.Name})
+		}
+		return out, nil
+	})
+}
+
+func (p *Provider) fetchBuildingOptions(ctx context.Context, client *httpclient.Client, baseKey, token, campusID string) ([]model.NamedOption, error) {
+	trimmedCampus := strings.TrimSpace(campusID)
+	key := "buildings|" + baseKey + "|" + trimmedCampus
+	list, err := p.optCache.GetOrFetch(ctx, key, staticOptionsTTL, func(fetchCtx context.Context) ([]model.NamedOption, error) {
 		q := url.Values{}
-		if campusID != "" {
-			q.Set("xqid", campusID)
+		if trimmedCampus != "" {
+			q.Set("xqid", trimmedCampus)
 		}
-		raw, err := p.postAPI(ctx, client, claims.UpstreamToken, "/tchBuildingList", q)
+		raw, err := p.postAPI(fetchCtx, client, token, "/tchBuildingList", q)
 		if err != nil {
-			bldgErr = err
-			return
+			return nil, err
 		}
 		var env struct {
-			Code     flexString `json:"code"`
-			Msg      string     `json:"Msg"`
-			MsgLower string     `json:"msg"`
-			Data     []struct {
+			envelopeMeta
+			Data []struct {
 				ID   string `json:"buildingId"`
 				Name string `json:"buildingName"`
 			} `json:"data"`
 		}
-		if err := json.Unmarshal(raw, &env); err == nil {
-			if cErr := checkEnvelopeError(string(env.Code), "", firstNonEmpty(env.Msg, env.MsgLower)); cErr != nil {
-				bldgErr = cErr
-				return
+		if err := decodeAPIResponse(raw, &env, "Invalid building list response"); err != nil {
+			return nil, err
+		}
+		if cErr := env.checkError(); cErr != nil {
+			return nil, cErr
+		}
+		out := make([]model.NamedOption, 0, len(env.Data))
+		for _, d := range env.Data {
+			id := strings.TrimSpace(d.ID)
+			if id == "" {
+				continue
 			}
-			for _, d := range env.Data {
-				buildings = append(buildings, model.NamedOption{ID: d.ID, Name: d.Name})
+			out = append(out, model.NamedOption{ID: id, Name: strings.TrimSpace(d.Name)})
+		}
+		return out, nil
+	})
+	if err == nil && trimmedCampus != "" && len(list) == 0 {
+		p.optCache.Delete(key)
+	}
+	return list, err
+}
+
+func normalizeCommaDate(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	parts := strings.Split(trimmed, ",")
+	if len(parts) == 3 {
+		y, yErr := strconv.Atoi(strings.TrimSpace(parts[0]))
+		m, mErr := strconv.Atoi(strings.TrimSpace(parts[1]))
+		d, dErr := strconv.Atoi(strings.TrimSpace(parts[2]))
+		if yErr == nil && mErr == nil && dErr == nil && y > 0 && m >= 1 && m <= 12 && d >= 1 && d <= 31 {
+			return fmt.Sprintf("%04d-%02d-%02d", y, m, d)
+		}
+	}
+	return strings.ReplaceAll(trimmed, ",", "-")
+}
+
+func hasOptionID(items []model.NamedOption, targetID string) bool {
+	for _, it := range items {
+		if it.ID == targetID {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Provider) FetchClassroomMeta(ctx context.Context, spec config.SchoolSpec, claims auth.SessionClaims, campusID, termID string) (model.ClassroomMetaResponse, error) {
+	client, err := p.statelessClient(spec.BaseURL)
+	if err != nil {
+		return model.ClassroomMetaResponse{}, err
+	}
+	subCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		campuses   []model.NamedOption
+		buildings  []model.NamedOption
+		targetTerm = strings.TrimSpace(termID)
+		bounds     termDateRange
+		campErr    error
+		bldgErr    error
+		dateErr    error
+		liveHit    bool
+		hitMu      sync.Mutex
+		wg         sync.WaitGroup
+	)
+	baseKey := strings.TrimRight(strings.TrimSpace(spec.BaseURL), "/")
+	if cache.IsForceRefresh(ctx) {
+		liveHit = true
+	} else {
+		if _, ok := p.optCache.Get("campuses|" + baseKey); !ok {
+			liveHit = true
+		}
+		if _, ok := p.optCache.Get("buildings|" + baseKey + "|" + strings.TrimSpace(campusID)); !ok {
+			liveHit = true
+		}
+		if targetTerm == "" {
+			if _, ok := p.strCache.Get("curTerm|" + baseKey); !ok {
+				liveHit = true
 			}
+		} else if _, ok := p.dateBoundsCache.Get("dates|" + baseKey + "|" + targetTerm); !ok {
+			liveHit = true
+		}
+	}
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		campuses, campErr = p.fetchCampusOptions(subCtx, client, baseKey, claims.UpstreamToken)
+		if isUnauthorizedErr(campErr) {
+			cancel()
 		}
 	}()
 	go func() {
 		defer wg.Done()
-		raw, err := p.postAPI(ctx, client, claims.UpstreamToken, "/resource/findZzd?zzd=jslx", nil)
-		if err != nil {
-			rtErr = err
-			return
-		}
-		var env struct {
-			Code     flexString `json:"code"`
-			Msg      string     `json:"Msg"`
-			MsgLower string     `json:"msg"`
-			Data     []struct {
-				Value string `json:"value"`
-				Text  string `json:"text"`
-			} `json:"data"`
-		}
-		if err := json.Unmarshal(raw, &env); err == nil {
-			if cErr := checkEnvelopeError(string(env.Code), "", firstNonEmpty(env.Msg, env.MsgLower)); cErr != nil {
-				rtErr = cErr
-				return
-			}
-			for _, d := range env.Data {
-				roomTypes = append(roomTypes, model.NamedOption{ID: d.Value, Name: d.Text})
-			}
+		buildings, bldgErr = p.fetchBuildingOptions(subCtx, client, baseKey, claims.UpstreamToken, campusID)
+		if isUnauthorizedErr(bldgErr) {
+			cancel()
 		}
 	}()
 	go func() {
 		defer wg.Done()
 		if targetTerm == "" {
 			var tErr error
-			targetTerm, tErr = p.fetchCurrentTermID(ctx, client, claims.UpstreamToken)
+			targetTerm, tErr = p.fetchCurrentTermID(subCtx, client, spec.BaseURL, claims.UpstreamToken)
 			if tErr != nil {
 				dateErr = tErr
-				if apiErr, ok := tErr.(*model.APIError); ok && apiErr.HTTPStatus == http.StatusUnauthorized {
+				if isUnauthorizedErr(tErr) {
+					cancel()
 					return
 				}
 			}
 		}
-		q := url.Values{}
-		if targetTerm != "" {
-			q.Set("semester", targetTerm)
+		if _, ok := p.dateBoundsCache.Get("dates|" + baseKey + "|" + targetTerm); !ok {
+			hitMu.Lock()
+			liveHit = true
+			hitMu.Unlock()
 		}
-		raw, err := p.postAPI(ctx, client, claims.UpstreamToken, "/getGgjxzlDate", q)
-		if err != nil {
-			if dateErr == nil {
-				dateErr = err
+		bounds, dateErr = p.dateBoundsCache.GetOrFetch(subCtx, "dates|"+baseKey+"|"+targetTerm, termBoundsTTL, func(fetchCtx context.Context) (termDateRange, error) {
+			q := url.Values{}
+			if targetTerm != "" {
+				q.Set("semester", targetTerm)
 			}
-			return
-		}
-		var env struct {
-			Code     flexString `json:"code"`
-			Msg      string     `json:"Msg"`
-			MsgLower string     `json:"msg"`
-			Data     []struct {
-				Start string `json:"startDate"`
-				End   string `json:"endDate"`
-			} `json:"data"`
-		}
-		if err := json.Unmarshal(raw, &env); err == nil {
-			if cErr := checkEnvelopeError(string(env.Code), "", firstNonEmpty(env.Msg, env.MsgLower)); cErr != nil {
-				if dateErr == nil {
-					dateErr = cErr
-				}
-				return
+			raw, err := p.postAPI(fetchCtx, client, claims.UpstreamToken, "/getGgjxzlDate", q)
+			if err != nil {
+				return termDateRange{}, err
 			}
-			if len(env.Data) > 0 {
-				startDate = strings.ReplaceAll(strings.TrimSpace(env.Data[0].Start), ",", "-")
-				endDate = strings.ReplaceAll(strings.TrimSpace(env.Data[0].End), ",", "-")
+			var env struct {
+				envelopeMeta
+				Data []struct {
+					Start string `json:"startDate"`
+					End   string `json:"endDate"`
+				} `json:"data"`
 			}
+			if err := decodeAPIResponse(raw, &env, "Invalid term date bounds response"); err != nil {
+				return termDateRange{}, err
+			}
+			if cErr := env.checkError(); cErr != nil {
+				return termDateRange{}, cErr
+			}
+			if len(env.Data) == 0 {
+				return termDateRange{}, errors.New("empty term date bounds")
+			}
+			sDate := normalizeCommaDate(env.Data[0].Start)
+			eDate := normalizeCommaDate(env.Data[0].End)
+			if sDate == "" && eDate == "" {
+				return termDateRange{}, errors.New("empty startDate and endDate")
+			}
+			return termDateRange{StartDate: sDate, EndDate: eDate}, nil
+		})
+		if isUnauthorizedErr(dateErr) {
+			cancel()
 		}
 	}()
 	wg.Wait()
 
-	if campErr != nil {
-		return model.ClassroomMetaResponse{}, campErr
-	}
-	for _, gErr := range []error{bldgErr, rtErr, dateErr} {
-		if apiErr, ok := gErr.(*model.APIError); ok && apiErr.HTTPStatus == http.StatusUnauthorized {
+	for _, gErr := range []error{campErr, bldgErr, dateErr} {
+		if isUnauthorizedErr(gErr) {
 			return model.ClassroomMetaResponse{}, gErr
+		}
+	}
+	if !liveHit {
+		// Verify upstream session token even when all metadata subcalls served from cache.
+		if _, liveErr := p.postAPI(ctx, client, claims.UpstreamToken, "/currentTerm", nil); isUnauthorizedErr(liveErr) {
+			return model.ClassroomMetaResponse{}, liveErr
+		}
+	}
+	if bldgErr != nil && campErr != nil && dateErr != nil {
+		return model.ClassroomMetaResponse{}, bldgErr
+	}
+	if trimmedCampus := strings.TrimSpace(campusID); trimmedCampus != "" && campErr == nil && !hasOptionID(campuses, trimmedCampus) && !cache.IsForceRefresh(ctx) {
+		p.optCache.Delete("campuses|" + baseKey)
+		if freshCampuses, fErr := p.fetchCampusOptions(cache.WithForceRefresh(ctx), client, baseKey, claims.UpstreamToken); fErr == nil {
+			campuses = freshCampuses
+		} else if isUnauthorizedErr(fErr) {
+			return model.ClassroomMetaResponse{}, fErr
 		}
 	}
 	return model.ClassroomMetaResponse{
 		TermID:    targetTerm,
-		StartDate: startDate,
-		EndDate:   endDate,
-		Campuses:  nonNilOptions(campuses),
-		Buildings: nonNilOptions(buildings),
-		RoomTypes: nonNilOptions(roomTypes),
+		CampusID:  strings.TrimSpace(campusID),
+		StartDate: bounds.StartDate,
+		EndDate:   bounds.EndDate,
+		Campuses:  nonNilOptions(append([]model.NamedOption(nil), campuses...)),
+		Buildings: nonNilOptions(append([]model.NamedOption(nil), buildings...)),
 		TimeSlots: append([]model.TimeSlot(nil), spec.TimeSlots...),
 	}, nil
 }
 
-func (p *Provider) FetchIdleClassrooms(ctx context.Context, spec config.SchoolSpec, claims auth.SessionClaims, date, startNode, endNode, campusID, buildingID, roomType string) (model.IdleClassroomsResponse, error) {
-	client, err := httpclient.New(spec.BaseURL)
-	if err != nil {
-		return model.IdleClassroomsResponse{}, err
-	}
-	sNode := padTwoDigits(startNode)
-	eNode := padTwoDigits(endNode)
+type rawIdleClassroomLeaf struct {
+	Name       string     `json:"classroomname"`
+	SeatNumber flexString `json:"seatnumber"`
+	Floor      flexString `json:"lc"`
+	Occupied   string     `json:"zyjc"`
+}
+
+func (p *Provider) fetchIdleClassroomsSingle(
+	ctx context.Context,
+	client *httpclient.Client,
+	token, date, nodeID, campusID, buildingID string,
+) ([]model.IdleClassroomItem, error) {
 	q := url.Values{}
 	q.Set("date", date)
-	q.Set("nodeId", sNode+eNode)
+	q.Set("nodeId", nodeID)
 	q.Set("campusId", campusID)
 	q.Set("buildingId", buildingID)
-	q.Set("jslx", roomType)
 
-	raw, err := p.postAPI(ctx, client, claims.UpstreamToken, "/student/getIdleClassroom", q)
+	raw, err := p.postAPI(ctx, client, token, "/student/getIdleClassroom", q)
 	if err != nil {
-		return model.IdleClassroomsResponse{}, err
+		return nil, err
 	}
 	var env struct {
-		Code      flexString `json:"code"`
-		ErrorCode flexString `json:"errorCode"`
-		Msg       string     `json:"Msg"`
-		Data      []struct {
-			Name       string     `json:"classroomname"`
-			SeatNumber flexString `json:"seatnumber"`
-			Floor      flexString `json:"lc"`
-			Occupied   string     `json:"zyjc"`
+		envelopeMeta
+		Data []struct {
+			rawIdleClassroomLeaf
+			BuildingName  string                 `json:"teachingBuildingName"`
+			ClassroomList []rawIdleClassroomLeaf `json:"classroomList"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(raw, &env); err != nil {
-		return model.IdleClassroomsResponse{}, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Invalid idle classrooms response", err)
+	if err := decodeAPIResponse(raw, &env, "Invalid idle classrooms response"); err != nil {
+		return nil, err
 	}
-	if err := checkEnvelopeError(string(env.Code), string(env.ErrorCode), env.Msg); err != nil {
-		return model.IdleClassroomsResponse{}, err
+	if err := env.checkError(); err != nil {
+		return nil, err
 	}
 	items := make([]model.IdleClassroomItem, 0, len(env.Data))
 	for _, d := range env.Data {
+		if len(d.ClassroomList) > 0 {
+			prefix := strings.TrimSpace(d.BuildingName)
+			for _, sub := range d.ClassroomList {
+				name := strings.TrimSpace(sub.Name)
+				if name == "" {
+					continue
+				}
+				if prefix != "" && !strings.HasPrefix(name, prefix) {
+					name = prefix + " " + name
+				}
+				items = append(items, model.IdleClassroomItem{
+					Name:             name,
+					SeatCount:        string(sub.SeatNumber),
+					Floor:            string(sub.Floor),
+					OccupiedSections: sub.Occupied,
+				})
+			}
+			continue
+		}
+		if strings.TrimSpace(d.Name) == "" {
+			continue
+		}
 		items = append(items, model.IdleClassroomItem{
 			Name:             d.Name,
 			SeatCount:        string(d.SeatNumber),
@@ -1527,13 +1917,173 @@ func (p *Provider) FetchIdleClassrooms(ctx context.Context, spec config.SchoolSp
 			OccupiedSections: d.Occupied,
 		})
 	}
+	return items, nil
+}
+
+func deduplicateIdleClassrooms(items []model.IdleClassroomItem) []model.IdleClassroomItem {
+	seen := make(map[string]struct{}, len(items))
+	out := make([]model.IdleClassroomItem, 0, len(items))
+	for _, it := range items {
+		key := it.Name + "\x00" + it.Floor + "\x00" + it.SeatCount
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, it)
+	}
+	return out
+}
+
+func occupiedSectionsOverlap(occupied string, targetWeekday, startNode, endNode int) bool {
+	if targetWeekday < 1 || targetWeekday > 7 || startNode < 1 || endNode < startNode {
+		return false
+	}
+	trimmed := strings.TrimSpace(occupied)
+	if trimmed == "" {
+		return false
+	}
+	tokens := strings.FieldsFunc(trimmed, func(r rune) bool {
+		return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '、'
+	})
+	for _, rawTok := range tokens {
+		tok := strings.TrimSpace(rawTok)
+		if len(tok) != 3 {
+			continue
+		}
+		wd, errW := strconv.Atoi(tok[:1])
+		sec, errS := strconv.Atoi(tok[1:])
+		if errW == nil && errS == nil && wd == targetWeekday && sec >= startNode && sec <= endNode {
+			return true
+		}
+	}
+	return false
+}
+
+func filterIdleClassrooms(items []model.IdleClassroomItem, date, startNode, endNode string) []model.IdleClassroomItem {
+	out := make([]model.IdleClassroomItem, 0, len(items))
+	var targetWeekday int
+	if dt, err := time.Parse("2006-01-02", strings.TrimSpace(date)); err == nil {
+		targetWeekday = int(dt.Weekday())
+		if targetWeekday == 0 {
+			targetWeekday = 7
+		}
+	}
+	sNum, errS := strconv.Atoi(strings.TrimSpace(startNode))
+	eNum, errE := strconv.Atoi(strings.TrimSpace(endNode))
+	checkOverlap := targetWeekday >= 1 && targetWeekday <= 7 && errS == nil && errE == nil && sNum >= 1 && eNum >= sNum
+
+	for _, it := range items {
+		if checkOverlap && occupiedSectionsOverlap(it.OccupiedSections, targetWeekday, sNum, eNum) {
+			continue
+		}
+		out = append(out, it)
+	}
+	return out
+}
+
+func (p *Provider) FetchIdleClassrooms(ctx context.Context, spec config.SchoolSpec, claims auth.SessionClaims, _termID, date, startNode, endNode, campusID, buildingID string) (model.IdleClassroomsResponse, error) {
+	client, err := p.statelessClient(spec.BaseURL)
+	if err != nil {
+		return model.IdleClassroomsResponse{}, err
+	}
+	sNode := padTwoDigits(startNode)
+	eNode := padTwoDigits(endNode)
+	nodeID := sNode + eNode
+	trimmedBuilding := strings.TrimSpace(buildingID)
+	trimmedCampus := strings.TrimSpace(campusID)
+	baseKey := strings.TrimRight(strings.TrimSpace(spec.BaseURL), "/")
+
+	var items []model.IdleClassroomItem
+	if trimmedBuilding != "" {
+		items, err = p.fetchIdleClassroomsSingle(ctx, client, claims.UpstreamToken, date, nodeID, trimmedCampus, trimmedBuilding)
+		if err != nil {
+			return model.IdleClassroomsResponse{}, err
+		}
+	} else {
+		_, needsBuilding := p.idleRequiresBuilding.Load(baseKey)
+		if !needsBuilding {
+			items, err = p.fetchIdleClassroomsSingle(ctx, client, claims.UpstreamToken, date, nodeID, trimmedCampus, "")
+			if err != nil {
+				return model.IdleClassroomsResponse{}, err
+			}
+		}
+		if needsBuilding || len(items) == 0 {
+			buildings, bErr := p.fetchBuildingOptions(ctx, client, baseKey, claims.UpstreamToken, trimmedCampus)
+			if bErr != nil {
+				if isUnauthorizedErr(bErr) || (needsBuilding && len(items) == 0) {
+					return model.IdleClassroomsResponse{}, bErr
+				}
+			}
+			if bErr == nil && len(buildings) > 0 {
+				subCtx, cancelLoop := context.WithCancel(ctx)
+				defer cancelLoop()
+
+				results := make([][]model.IdleClassroomItem, len(buildings))
+				errs := make([]error, len(buildings))
+				sem := make(chan struct{}, maxConcurrentBuildings)
+				var wg sync.WaitGroup
+				for idx, b := range buildings {
+					wg.Add(1)
+					go func(i int, bID string) {
+						defer wg.Done()
+						select {
+						case sem <- struct{}{}:
+						case <-subCtx.Done():
+							errs[i] = classifyContextErr(subCtx.Err())
+							return
+						}
+						defer func() { <-sem }()
+						list, qErr := p.fetchIdleClassroomsSingle(subCtx, client, claims.UpstreamToken, date, nodeID, trimmedCampus, bID)
+						if qErr != nil {
+							errs[i] = qErr
+							if isUnauthorizedErr(qErr) {
+								cancelLoop()
+							}
+							return
+						}
+						results[i] = list
+					}(idx, b.ID)
+				}
+				wg.Wait()
+
+				var firstErr error
+				var anySucceeded bool
+				for _, qErr := range errs {
+					if isUnauthorizedErr(qErr) {
+						return model.IdleClassroomsResponse{}, qErr
+					}
+					if qErr != nil && firstErr == nil {
+						firstErr = qErr
+					} else if qErr == nil {
+						anySucceeded = true
+					}
+				}
+				if !anySucceeded && firstErr != nil {
+					return model.IdleClassroomsResponse{}, firstErr
+				}
+				merged := make([]model.IdleClassroomItem, 0)
+				for _, list := range results {
+					merged = append(merged, list...)
+				}
+				merged = deduplicateIdleClassrooms(merged)
+				if len(merged) > 0 {
+					p.idleRequiresBuilding.Store(baseKey, true)
+					items = merged
+				} else if needsBuilding && len(items) == 0 {
+					items = []model.IdleClassroomItem{}
+				}
+			}
+		}
+	}
+
+	items = filterIdleClassrooms(items, date, startNode, endNode)
+
 	return model.IdleClassroomsResponse{
 		Date:       date,
 		StartNode:  sNode,
 		EndNode:    eNode,
-		CampusID:   campusID,
-		BuildingID: buildingID,
-		RoomType:   roomType,
+		CampusID:   trimmedCampus,
+		BuildingID: trimmedBuilding,
 		Items:      items,
 	}, nil
 }
@@ -1575,6 +2125,48 @@ func (p *Provider) postAPI(ctx context.Context, client *httpclient.Client, token
 		return nil, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Upstream API returned unexpected HTTP status", nil)
 	}
 	return res.Bytes, nil
+}
+
+type envelopeMeta struct {
+	Code         flexString `json:"code"`
+	ErrorCode    flexString `json:"errorCode"`
+	Msg          string     `json:"Msg"`
+	MsgLower     string     `json:"msg"`
+	Message      string     `json:"message"`
+	ErrorMessage string     `json:"errorMessage"`
+}
+
+func (e envelopeMeta) checkError() error {
+	return checkEnvelopeError(
+		string(e.Code),
+		string(e.ErrorCode),
+		firstNonEmpty(e.Msg, e.MsgLower, e.Message, e.ErrorMessage),
+	)
+}
+
+func decodeAPIResponse(raw []byte, dst any, invalidMsg string) error {
+	if err := json.Unmarshal(raw, dst); err != nil {
+		if envErr := checkRawEnvelope(raw); envErr != nil {
+			return envErr
+		}
+		return model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", invalidMsg, err)
+	}
+	return nil
+}
+
+func isUnauthorizedErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var apiErr *model.APIError
+	return errors.As(err, &apiErr) && apiErr.HTTPStatus == http.StatusUnauthorized
+}
+
+func classifyContextErr(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return model.NewAPIError(http.StatusGatewayTimeout, "UPSTREAM_TIMEOUT", "Upstream request timed out", err)
+	}
+	return model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Upstream request canceled", err)
 }
 
 func selectTargetTerms(resp model.TermsResponse, termID, scope string) []string {
@@ -1645,33 +2237,41 @@ func isCredentialError(msg string) bool {
 		strings.Contains(msg, "不存在")
 }
 
+func checkRawEnvelope(raw []byte) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	if trimmed[0] == '{' {
+		var env envelopeMeta
+		if err := json.Unmarshal(trimmed, &env); err == nil {
+			return env.checkError()
+		}
+		return nil
+	}
+	lower := strings.ToLower(string(trimmed))
+	if strings.Contains(lower, "<html") && (strings.Contains(lower, "login") || strings.Contains(lower, "登录")) {
+		return model.NewAPIError(http.StatusUnauthorized, "SESSION_EXPIRED", "Upstream redirected to login page", nil)
+	}
+	return nil
+}
+
 func isSessionExpiredMsg(msg string) bool {
 	lower := strings.ToLower(msg)
-	return strings.Contains(lower, "token") || strings.Contains(msg, "登录") || strings.Contains(msg, "失效") || strings.Contains(msg, "过期") || strings.Contains(msg, "认证")
+	return strings.Contains(lower, "token") ||
+		strings.Contains(lower, "unauthorized") ||
+		strings.Contains(msg, "未授权") ||
+		strings.Contains(msg, "无权") ||
+		strings.Contains(msg, "登录") ||
+		strings.Contains(msg, "失效") ||
+		strings.Contains(msg, "过期") ||
+		strings.Contains(msg, "认证")
 }
 
 func firstNonEmpty(values ...string) string {
 	for _, v := range values {
 		if s := strings.TrimSpace(v); s != "" {
 			return s
-		}
-	}
-	return ""
-}
-
-func anyToString(v any) string {
-	if v == nil {
-		return ""
-	}
-	return strings.TrimSpace(fmt.Sprint(v))
-}
-
-func lookupAny(m map[string]any, keys ...string) string {
-	for _, k := range keys {
-		if v, ok := m[k]; ok && v != nil {
-			if s := strings.TrimSpace(fmt.Sprint(v)); s != "" {
-				return s
-			}
 		}
 	}
 	return ""

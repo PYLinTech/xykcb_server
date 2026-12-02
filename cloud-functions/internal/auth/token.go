@@ -93,6 +93,15 @@ func NewCodec(secret string) *Codec {
 	return mustNewCodec(key[:])
 }
 
+// NewCodecWithClock creates a Codec with a custom clock function (for testing TTL expiry).
+func NewCodecWithClock(secret string, now func() time.Time) *Codec {
+	c := NewCodec(secret)
+	if now != nil {
+		c.now = now
+	}
+	return c
+}
+
 func mustNewCodec(key []byte) *Codec {
 	block, err := aes.NewCipher(key)
 	if err != nil {

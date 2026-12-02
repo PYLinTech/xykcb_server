@@ -61,7 +61,7 @@ func TestSessionTokenRoundTripAndIsolation(t *testing.T) {
 		t.Fatal("expected tampered token to be rejected")
 	}
 
-	// Expired token must fail.
+	// Expired authentic token must fail OpenSession.
 	codec.now = func() time.Time { return now.Add(SessionTTL + time.Second) }
 	if _, err := codec.OpenSession(tok); err == nil {
 		t.Fatal("expected expired token to be rejected")

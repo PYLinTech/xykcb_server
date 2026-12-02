@@ -450,12 +450,16 @@ func TestProfileSpacedLabelsAndTrailingColon(t *testing.T) {
 		Cookies: []auth.SerializedCookie{{Name: "JSESSIONID", Value: "OK", Path: "/"}},
 	}
 
-	prof, err := p.FetchProfile(context.Background(), spec, claims)
+	cli, err := restoreClient(spec, claims)
+	if err != nil {
+		t.Fatalf("restoreClient failed: %v", err)
+	}
+	prof, enrollYear, err := p.fetchProfileWithEnrollYear(context.Background(), cli, spec, claims.Account)
 	if err != nil {
 		t.Fatalf("FetchProfile returned unexpected error: %v", err)
 	}
-	if prof.StudentID != "20260001" || prof.Name != "测试学生" || prof.Academy != "计算机学院" || prof.Major != "软件工程" || prof.ClassName != "软工1班" || prof.Grade != "2026" {
-		t.Fatalf("unexpected profile parsed from spaced/colon labels: %+v", prof)
+	if prof.StudentID != "20260001" || prof.Name != "测试学生" || prof.Academy != "计算机学院" || prof.Major != "软件工程" || prof.ClassName != "软工1班" || enrollYear != "2026" {
+		t.Fatalf("unexpected profile parsed from spaced/colon labels: %+v (enrollYear=%q)", prof, enrollYear)
 	}
 
 	hMap := buildHeaderIndexFromStrings([]string{" 课 程 名 称 ： ", "Lecture Hours"})
@@ -476,10 +480,12 @@ func TestComputePassStatusEdgeCases(t *testing.T) {
 		{"通过", "", "及格"},
 		{"P", "", "及格"},
 		{"pass", "", "及格"},
-		{"审核中", "", "不及格"},
-		{"待审核", "", "不及格"},
-		{"缓考", "", "不及格"},
-		{"未录入", "", "不及格"},
+		{"请评教", "", "请评教"},
+		{"未评教", "", "请评教"},
+		{"审核中", "", "审核中"},
+		{"待审核", "", "待审核"},
+		{"缓考", "", "缓考"},
+		{"未录入", "", "未录入"},
 		{"F", "", "不及格"},
 	}
 	for _, tc := range cases {
@@ -559,5 +565,105 @@ func TestTextbooksPropagatesSessionExpiredFromQR(t *testing.T) {
 		t.Fatal("expected error when /xsjcqr returns login HTML")
 	} else if apiErr, ok := err.(*model.APIError); !ok || apiErr.HTTPStatus != http.StatusUnauthorized || apiErr.Code != "SESSION_EXPIRED" {
 		t.Fatalf("expected 401 SESSION_EXPIRED on /xsjcqr login HTML, got %#v", err)
+	}
+}
+
+func TestFetchProfileStructuralSectionsAndHeaders(t *testing.T) {
+	htmlWithBannerSection := `<html><body>
+	<table id="xjkpTable">
+		<tr><td>院系：信息学院</td><td>专业：软件工程</td><td>班级：软工2301</td><td>学号：20230001</td></tr>
+		<tr><td>姓名</td><td>张三</td><td>性别</td><td>男</td><td>出生日期</td><td>2005-03-15</td><td>入学日期</td><td>20230901</td></tr>
+		<tr><td colspan="8">家庭成员情况</td></tr>
+		<tr><td>姓名</td><td>与本人关系</td><td>性别</td><td>工作单位</td><td>出生日期</td><td>联系电话</td><td>职务</td><td>备注</td></tr>
+		<tr><td>张大明</td><td>父子</td><td>男</td><td>某公司</td><td>1978-01-01</td><td>13800000000</td><td>工程师</td><td></td></tr>
+	</table>
+	</body></html>`
+
+	htmlEmptyNameBeforeBanner := `<html><body>
+	<table id="xjkpTable">
+		<tr><td>学号：20230002</td></tr>
+		<tr><td>姓名</td><td></td><td>性别</td><td>女</td></tr>
+		<tr><td colspan="4">家庭成员情况</td></tr>
+		<tr><td>姓名</td><td>与本人关系</td><td>工作单位</td><td>联系电话</td></tr>
+	</table>
+	</body></html>`
+
+	htmlWithRowspanAndResumedSection := `<html><body>
+	<table id="xjkpTable">
+		<tr><td colspan="6">个人基本信息</td></tr>
+		<tr><td>学号</td><td>20240003</td><td>姓名</td><td></td><td>性别</td><td>女</td></tr>
+		<tr><td rowspan="3">家庭成员</td><td>姓名</td><td>与本人关系</td><td>工作单位</td><td>出生日期</td><td>联系电话</td></tr>
+		<tr><td>李四</td><td>母女</td><td>某医院</td><td>1979-05-01</td><td>13900000000</td></tr>
+		<tr><td>李三</td><td>父女</td><td>某学校</td><td>1977-08-02</td><td>13700000000</td></tr>
+		<tr><td colspan="6">入学信息</td></tr>
+		<tr><td>入学日期</td><td>20240901</td><td>班级</td><td>软工2402</td><td></td><td></td></tr>
+	</table>
+	</body></html>`
+
+	htmlWithPureTHHeader := `<html><body>
+	<table id="xjkpTable">
+		<tr><th>姓名</th><th>与本人关系</th></tr>
+		<tr><td>姓名</td><td>王五</td></tr>
+	</table>
+	</body></html>`
+
+	var body string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	p := New(auth.NewCodec("test-secret-32-chars-minimum-ok"))
+	spec := config.SchoolSpec{
+		ID:           "mock",
+		Driver:       config.DriverQZJXSXD,
+		BaseURL:      srv.URL,
+		Capabilities: []string{"profile"},
+	}
+	claims := auth.SessionClaims{
+		School:  "mock",
+		Account: "20230001",
+		Cookies: []auth.SerializedCookie{{Name: "JSESSIONID", Value: "OK", Path: "/"}},
+	}
+	cli, err := restoreClient(spec, claims)
+	if err != nil {
+		t.Fatalf("restoreClient failed: %v", err)
+	}
+
+	body = htmlWithBannerSection
+	prof, enrollYear, err := p.fetchProfileWithEnrollYear(context.Background(), cli, spec, claims.Account)
+	if err != nil {
+		t.Fatalf("fetchProfileWithEnrollYear (banner) failed: %v", err)
+	}
+	if prof.Name != "张三" || prof.Gender != "男" || prof.BirthDate != "2005-03-15" || enrollYear != "2023" {
+		t.Fatalf("expected top personal info preserved, got %+v (enrollYear=%q)", prof, enrollYear)
+	}
+
+	body = htmlEmptyNameBeforeBanner
+	prof2, _, err := p.fetchProfileWithEnrollYear(context.Background(), cli, spec, "20230002")
+	if err != nil {
+		t.Fatalf("fetchProfileWithEnrollYear (empty name + banner) failed: %v", err)
+	}
+	if prof2.Name != "" {
+		t.Fatalf("expected family section skipped structurally, got Name=%q", prof2.Name)
+	}
+
+	body = htmlWithRowspanAndResumedSection
+	prof3, enrollYear3, err := p.fetchProfileWithEnrollYear(context.Background(), cli, spec, "20240003")
+	if err != nil {
+		t.Fatalf("fetchProfileWithEnrollYear (rowspan + resumed) failed: %v", err)
+	}
+	if prof3.Name != "" || prof3.ClassName != "软工2402" || enrollYear3 != "2024" {
+		t.Fatalf("expected rowspan family block skipped and resumed personal info parsed, got %+v (enrollYear=%q)", prof3, enrollYear3)
+	}
+
+	body = htmlWithPureTHHeader
+	prof4, _, err := p.fetchProfileWithEnrollYear(context.Background(), cli, spec, "20240004")
+	if err != nil {
+		t.Fatalf("fetchProfileWithEnrollYear (TH header) failed: %v", err)
+	}
+	if prof4.Name != "王五" {
+		t.Fatalf("expected pure <th> header skipped, got Name=%q", prof4.Name)
 	}
 }

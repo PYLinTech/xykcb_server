@@ -29,8 +29,9 @@ var sharedTransport = &http.Transport{
 	Proxy:                 http.ProxyFromEnvironment,
 	DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 	MaxIdleConns:          64,
-	MaxIdleConnsPerHost:   16,
-	IdleConnTimeout:       60 * time.Second,
+	MaxIdleConnsPerHost:   32,
+	IdleConnTimeout:       90 * time.Second,
+	ForceAttemptHTTP2:     true,
 	TLSHandshakeTimeout:   10 * time.Second,
 	ResponseHeaderTimeout: 20 * time.Second,
 	ExpectContinueTimeout: 1 * time.Second,
@@ -67,11 +68,23 @@ type trackedCookie struct {
 
 // New creates a single-session Client rooted at baseURL using standard DNS and TLS verification.
 func New(baseURL string) (*Client, error) {
+	return newClient(baseURL, true)
+}
+
+// NewStateless creates a cookie-less Client safe to reuse concurrently for token-header-based providers.
+func NewStateless(baseURL string) (*Client, error) {
+	return newClient(baseURL, false)
+}
+
+func newClient(baseURL string, withCookies bool) (*Client, error) {
 	parsed, err := url.Parse(strings.TrimRight(strings.TrimSpace(baseURL), "/"))
 	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
 		return nil, model.NewAPIError(http.StatusInternalServerError, "INTERNAL_ERROR", "Invalid upstream base URL", err)
 	}
-	jar, _ := cookiejar.New(nil)
+	var jar http.CookieJar
+	if withCookies {
+		jar, _ = cookiejar.New(nil)
+	}
 	return &Client{
 		baseURL: parsed,
 		jar:     jar,
@@ -88,6 +101,9 @@ func New(baseURL string) (*Client, error) {
 
 // ExportCookies returns all active cookies recorded across root and context paths (e.g. "/" and "/jsxsd").
 func (c *Client) ExportCookies() []auth.SerializedCookie {
+	if c.jar == nil {
+		return nil
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -120,7 +136,7 @@ func (c *Client) ExportCookies() []auth.SerializedCookie {
 
 // ImportCookies restores previously serialized cookies onto their exact origin/subpath scopes.
 func (c *Client) ImportCookies(cookies []auth.SerializedCookie) {
-	if len(cookies) == 0 {
+	if c.jar == nil || len(cookies) == 0 {
 		return
 	}
 	c.mu.Lock()
@@ -152,7 +168,7 @@ func (c *Client) ImportCookies(cookies []auth.SerializedCookie) {
 }
 
 func (c *Client) recordResponseCookies(reqURL *url.URL, respCookies []*http.Cookie) {
-	if reqURL == nil || len(respCookies) == 0 {
+	if c.jar == nil || reqURL == nil || len(respCookies) == 0 {
 		return
 	}
 	c.mu.Lock()
@@ -315,7 +331,7 @@ func (c *Client) Do(ctx context.Context, method, path string, body []byte, conte
 func (c *Client) doOnce(ctx context.Context, method, startURL string, body []byte, contentType string, headers map[string]string) (Response, bool, error) {
 	currentURL := startURL
 	currentMethod := strings.ToUpper(strings.TrimSpace(method))
-	currentBody := append([]byte(nil), body...)
+	currentBody := body
 	currentCT := contentType
 	referer := c.baseURL.String() + "/"
 
@@ -365,8 +381,8 @@ func (c *Client) doOnce(ctx context.Context, method, startURL string, body []byt
 			if (nextURL.Scheme != "http" && nextURL.Scheme != "https") || nextURL.User != nil {
 				return Response{}, false, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Upstream redirected to unsupported URL", nil)
 			}
-			if !strings.EqualFold(nextURL.Hostname(), c.baseURL.Hostname()) {
-				return Response{}, false, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Upstream redirected to a disallowed external host", nil)
+			if !c.isSameOrigin(nextURL) {
+				return Response{}, false, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Upstream redirected to a disallowed external host or scheme", nil)
 			}
 			referer = resp.Request.URL.Scheme + "://" + resp.Request.URL.Host + "/"
 			currentURL = nextURL.String()
@@ -407,7 +423,18 @@ func (c *Client) doOnce(ctx context.Context, method, startURL string, body []byt
 			return Response{}, retryable, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Upstream server returned 5xx error", nil)
 		}
 
-		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes+1))
+		var (
+			raw     []byte
+			readErr error
+		)
+		limited := io.LimitReader(resp.Body, maxBodyBytes+1)
+		if resp.ContentLength > 0 && resp.ContentLength <= maxBodyBytes {
+			buf := bytes.NewBuffer(make([]byte, 0, resp.ContentLength))
+			_, readErr = io.Copy(buf, limited)
+			raw = buf.Bytes()
+		} else {
+			raw, readErr = io.ReadAll(limited)
+		}
 		_ = resp.Body.Close()
 		if readErr != nil {
 			return Response{}, !errors.Is(readErr, context.Canceled), classifyNetError(readErr)
@@ -430,13 +457,38 @@ func isSensitiveHeader(k string) bool {
 	return strings.EqualFold(k, "Authorization") || strings.EqualFold(k, "token") || strings.EqualFold(k, "Cookie")
 }
 
+func effectivePort(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	if strings.EqualFold(u.Scheme, "http") {
+		return "80"
+	}
+	return ""
+}
+
+func (c *Client) isSameOrigin(u *url.URL) bool {
+	if u == nil || c.baseURL == nil {
+		return false
+	}
+	return strings.EqualFold(u.Scheme, c.baseURL.Scheme) &&
+		strings.EqualFold(u.Hostname(), c.baseURL.Hostname()) &&
+		effectivePort(u) == effectivePort(c.baseURL)
+}
+
 func (c *Client) resolve(path string) (string, error) {
 	if strings.HasPrefix(path, "http://") || strings.HasPrefix(path, "https://") {
 		u, err := url.Parse(path)
 		if err != nil {
 			return "", err
 		}
-		if !strings.EqualFold(u.Hostname(), c.baseURL.Hostname()) {
+		if !c.isSameOrigin(u) {
 			return "", errors.New("disallowed cross-origin request URL")
 		}
 		return u.String(), nil

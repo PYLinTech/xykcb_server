@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -126,6 +127,16 @@ func TestCrossOriginRedirectBlockedAndRetrySemantics(t *testing.T) {
 	}
 	if _, err := cl.Get(context.Background(), "/ssrf", nil); err == nil {
 		t.Fatal("expected cross-origin redirect to be rejected")
+	}
+	// Scheme downgrade or cross-port redirect on same hostname must also be rejected.
+	downgradeURL := strings.Replace(srv.URL, "http://", "https://", 1) + "/downgrade"
+	if clHTTPS, err := New(strings.Replace(srv.URL, "http://", "https://", 1)); err == nil {
+		if _, err := clHTTPS.resolve(downgradeURL); err != nil {
+			t.Fatalf("unexpected error for matching origin: %v", err)
+		}
+		if _, err := clHTTPS.resolve(srv.URL + "/downgrade"); err == nil {
+			t.Fatal("expected scheme downgrade to be rejected by resolve")
+		}
 	}
 	if externalHit {
 		t.Fatal("external host must not be contacted")

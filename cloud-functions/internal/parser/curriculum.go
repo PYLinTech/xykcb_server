@@ -4,11 +4,15 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"hash"
+	"io"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/net/html"
 
@@ -16,16 +20,16 @@ import (
 )
 
 var (
-	reParens     = regexp.MustCompile(`\(.*?\)|（.*?）`)
-	reBrackets   = regexp.MustCompile(`【.*?】`)
-	reBracketSec = regexp.MustCompile(`\[[^\]]*\]`)
-	reRange      = regexp.MustCompile(`^(\d+)\s*-\s*(\d+)$`)
-	reDecimalInt = regexp.MustCompile(`^\+?\d+$`)
-	reSections   = regexp.MustCompile(`\[([0-9,，、;；\-～~—–\s]+)小?节\]`)
-	reCalWeek    = regexp.MustCompile(`^(?:第\s*)?(\d+)\s*(?:周)?$`)
-	reCalDateZH  = regexp.MustCompile(`(\d{4})年(\d{1,2})月(\d{1,2})日?`)
-	reCalDateISO = regexp.MustCompile(`(\d{4})[-/](\d{1,2})[-/](\d{1,2})`)
-	reSpaceRuns  = regexp.MustCompile(`\s+`)
+	reParens               = regexp.MustCompile(`\(.*?\)|（.*?）`)
+	reBrackets             = regexp.MustCompile(`【.*?】`)
+	reBracketSec           = regexp.MustCompile(`\[[^\]]*\]`)
+	reRange                = regexp.MustCompile(`^(\d+)\s*-\s*(\d+)$`)
+	reDecimalInt           = regexp.MustCompile(`^\+?\d+$`)
+	reSections             = regexp.MustCompile(`\[([0-9,，、;；\-～~—–\s]+)小?节\]`)
+	reCalWeek              = regexp.MustCompile(`^(?:第\s*)?(\d+)\s*(?:周)?$`)
+	reCalDateZH            = regexp.MustCompile(`(\d{4})年(\d{1,2})月(\d{1,2})日?`)
+	reCalDateISO           = regexp.MustCompile(`(\d{4})[-/](\d{1,2})[-/](\d{1,2})`)
+	replacerWeekSeparators = strings.NewReplacer("，", ",", "、", ",", ";", ",", "；", ",", "～", "-", "~", "-", "—", "-", "–", "-")
 )
 
 // ParseCompactClassTime parses Qiangzhi mobile classTime strings like "10102" into weekday and sections.
@@ -74,7 +78,7 @@ func ParseWeeks(raw string) []int {
 	s = reBrackets.ReplaceAllString(s, "")
 	s = strings.ReplaceAll(s, "（", "(")
 	s = strings.ReplaceAll(s, "）", ")")
-	s = strings.NewReplacer("，", ",", "、", ",", ";", ",", "；", ",", "～", "-", "~", "-", "—", "-", "–", "-").Replace(s)
+	s = replacerWeekSeparators.Replace(s)
 
 	type weekSeg struct {
 		numbers []int
@@ -182,7 +186,7 @@ func ParseSections(raw string, fallback []int) []int {
 
 // ExpandSectionExpr parses section ranges or explicit hyphen/comma lists (e.g. "01-04" or "01-02-03-04").
 func ExpandSectionExpr(expr string) []int {
-	normalized := strings.NewReplacer("，", ",", "、", ",", ";", ",", "；", ",", "～", "-", "~", "-", "—", "-", "–", "-").Replace(expr)
+	normalized := replacerWeekSeparators.Replace(expr)
 	var nums []int
 	for _, seg := range strings.Split(normalized, ",") {
 		seg = strings.TrimSpace(seg)
@@ -231,17 +235,102 @@ func CleanLocation(raw string) string {
 
 // CleanText collapses whitespace and trims NBSP/control runs.
 func CleanText(raw string) string {
-	s := strings.ReplaceAll(raw, "\u00a0", " ")
-	s = reSpaceRuns.ReplaceAllString(s, " ")
-	return strings.TrimSpace(s)
+	if raw == "" {
+		return ""
+	}
+	clean := true
+	prevSpace := true
+	for i := 0; i < len(raw); {
+		b := raw[i]
+		if b < 0x80 {
+			if b == ' ' {
+				if prevSpace {
+					clean = false
+					break
+				}
+				prevSpace = true
+			} else if b == '\t' || b == '\n' || b == '\r' || b == '\f' || b == '\v' {
+				clean = false
+				break
+			} else {
+				prevSpace = false
+			}
+			i++
+			continue
+		}
+		r, w := utf8.DecodeRuneInString(raw[i:])
+		if unicode.IsSpace(r) {
+			clean = false
+			break
+		}
+		prevSpace = false
+		i += w
+	}
+	if clean && !prevSpace {
+		return raw
+	}
+
+	var b strings.Builder
+	inSpace := false
+	wrote := false
+	for _, r := range raw {
+		if unicode.IsSpace(r) {
+			if wrote {
+				inSpace = true
+			}
+			continue
+		}
+		if !wrote {
+			b.Grow(len(raw))
+		}
+		if inSpace {
+			b.WriteByte(' ')
+			inSpace = false
+		}
+		b.WriteRune(r)
+		wrote = true
+	}
+	if !wrote {
+		return ""
+	}
+	return b.String()
 }
 
 // ComputeCourseID generates a deterministic 12-hex identifier for a normalized course entry.
 func ComputeCourseID(termID, courseCode, name, location, teacher string, weekday int, sections, weeks []int) string {
-	key := fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s\x00%d\x00%s\x00%s",
-		termID, courseCode, name, location, teacher, weekday, joinInts(sections), joinInts(weeks))
-	sum := sha256.Sum256([]byte(key))
+	h := sha256.New()
+	nul := [1]byte{0}
+	comma := [1]byte{','}
+	var numBuf [24]byte
+
+	_, _ = io.WriteString(h, termID)
+	_, _ = h.Write(nul[:])
+	_, _ = io.WriteString(h, courseCode)
+	_, _ = h.Write(nul[:])
+	_, _ = io.WriteString(h, name)
+	_, _ = h.Write(nul[:])
+	_, _ = io.WriteString(h, location)
+	_, _ = h.Write(nul[:])
+	_, _ = io.WriteString(h, teacher)
+	_, _ = h.Write(nul[:])
+	_, _ = h.Write(strconv.AppendInt(numBuf[:0], int64(weekday), 10))
+	_, _ = h.Write(nul[:])
+	writeHashInts(h, &numBuf, comma[:], sections)
+	_, _ = h.Write(nul[:])
+	writeHashInts(h, &numBuf, comma[:], weeks)
+
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
 	return hex.EncodeToString(sum[:6])
+}
+
+func writeHashInts(h hash.Hash, numBuf *[24]byte, comma []byte, in []int) {
+	for i, v := range in {
+		if i > 0 {
+			_, _ = h.Write(comma)
+		}
+		_, _ = h.Write(strconv.AppendInt(numBuf[:0], int64(v), 10))
+	}
 }
 
 // DeduplicateAndSortCourses ensures stable ordering and removes exact duplicate occurrences.
@@ -298,30 +387,24 @@ func UniqueSortedInts(in []int) []int {
 	if len(in) == 0 {
 		return nil
 	}
-	seen := make(map[int]bool, len(in))
 	out := make([]int, 0, len(in))
 	for _, v := range in {
-		if v > 0 && !seen[v] {
-			seen[v] = true
+		if v > 0 {
 			out = append(out, v)
 		}
 	}
+	if len(out) == 0 {
+		return nil
+	}
 	sort.Ints(out)
-	return out
-}
-
-func joinInts(in []int) string {
-	if len(in) == 0 {
-		return ""
-	}
-	var b strings.Builder
-	for i, v := range in {
-		if i > 0 {
-			b.WriteByte(',')
+	n := 1
+	for i := 1; i < len(out); i++ {
+		if out[i] != out[n-1] {
+			out[n] = out[i]
+			n++
 		}
-		b.WriteString(strconv.Itoa(v))
 	}
-	return b.String()
+	return out[:n]
 }
 
 // ---- HTML DOM Helpers (golang.org/x/net/html) ----
@@ -692,4 +775,37 @@ func extractCalendarDate(cell *html.Node) (time.Time, bool) {
 	}
 	walk(cell)
 	return found, ok
+}
+
+// NormalizeOpenSemester sorts and deduplicates comma/separator-delimited numeric semester lists (e.g. "2,1,3,4" -> "1,2,3,4").
+// Academic term codes (e.g. "2026-2027-1") or free-form strings are returned trimmed unchanged.
+func NormalizeOpenSemester(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.Contains(trimmed, "-") {
+		return trimmed
+	}
+	parts := strings.FieldsFunc(trimmed, func(r rune) bool {
+		return r == ',' || r == '，' || r == '、' || unicode.IsSpace(r)
+	})
+	if len(parts) == 0 {
+		return trimmed
+	}
+	nums := make([]int, 0, len(parts))
+	seen := make(map[int]bool, len(parts))
+	for _, p := range parts {
+		n, err := strconv.Atoi(p)
+		if err != nil || n <= 0 {
+			return trimmed
+		}
+		if !seen[n] {
+			seen[n] = true
+			nums = append(nums, n)
+		}
+	}
+	sort.Ints(nums)
+	out := make([]string, len(nums))
+	for i, n := range nums {
+		out[i] = strconv.Itoa(n)
+	}
+	return strings.Join(out, ",")
 }

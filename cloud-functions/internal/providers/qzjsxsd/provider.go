@@ -1,8 +1,10 @@
 package qzjsxsd
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"mime"
 	"net/http"
@@ -17,13 +19,20 @@ import (
 	"golang.org/x/net/html"
 
 	"xykcb-server/internal/auth"
+	"xykcb-server/internal/cache"
 	"xykcb-server/internal/config"
 	"xykcb-server/internal/httpclient"
 	"xykcb-server/internal/model"
 	"xykcb-server/internal/parser"
 )
 
-const scheduleRequestInterval = 900 * time.Millisecond
+const (
+	scheduleRequestInterval = 900 * time.Millisecond
+	calendarBoundsTTL       = 6 * time.Hour
+	classroomFormMetaTTL    = 30 * time.Minute
+	currentTermTTL          = 15 * time.Minute
+	homeWeekMaxTTL          = 15 * time.Minute
+)
 
 var (
 	reTermCode     = regexp.MustCompile(`^[0-9]{4}-[0-9]{4}-[123]$`)
@@ -38,14 +47,71 @@ var (
 	reRemarkEntry  = regexp.MustCompile(`^(.*?)\s+([^\s]+)\s+((?:第?\s*[0-9,\-、~～]+(?:\s*周)?(?:\([单双周]+\))?(?:[,，、;；]\s*)?)+)$`)
 )
 
+type calendarBounds struct {
+	StartDate string
+	EndDate   string
+	MaxWeeks  int
+}
+
+type classroomFormMeta struct {
+	Campuses     []model.NamedOption
+	AllTerms     []model.TermMeta
+	SelectedTerm string
+	KbjcmsID     string
+}
+
+type homeWeekInfo struct {
+	CurrentWeek int
+	TotalWeeks  int
+}
+
 // Provider implements Qiangzhi PC /Logon.do + /jsxsd/ HTML protocol (used by HYNU & USC).
 type Provider struct {
-	codec *auth.Codec
+	codec          *auth.Codec
+	calCache       *cache.TTLCache[calendarBounds]
+	classFormCache *cache.TTLCache[classroomFormMeta]
+	termCache      *cache.TTLCache[string]
+	homeWeekCache  *cache.TTLCache[homeWeekInfo]
 }
 
 // New creates a qzjsxsd provider instance.
 func New(codec *auth.Codec) *Provider {
-	return &Provider{codec: codec}
+	return &Provider{
+		codec:          codec,
+		calCache:       cache.New[calendarBounds](128),
+		classFormCache: cache.New[classroomFormMeta](64),
+		termCache:      cache.New[string](64),
+		homeWeekCache:  cache.New[homeWeekInfo](64),
+	}
+}
+
+func (p *Provider) setCachedCurrentTerm(baseURL, termID string) {
+	tid := strings.TrimSpace(termID)
+	if tid == "" {
+		return
+	}
+	baseKey := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	p.termCache.Set("curTerm|"+baseKey, tid, currentTermTTL)
+}
+
+func (p *Provider) getCachedCurrentTerm(ctx context.Context, baseURL string) (string, bool) {
+	baseKey := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	return p.termCache.GetWithContext(ctx, "curTerm|"+baseKey)
+}
+
+func (p *Provider) getHomeCurrentWeek(ctx context.Context, client *httpclient.Client, spec config.SchoolSpec) (homeWeekInfo, error) {
+	key := "homeWeek|" + strings.TrimRight(strings.TrimSpace(spec.BaseURL), "/")
+	ttl := cache.UntilNextShanghaiMidnight(time.Now(), homeWeekMaxTTL)
+	return p.homeWeekCache.GetOrFetch(ctx, key, ttl, func(fetchCtx context.Context) (homeWeekInfo, error) {
+		cw, tw, err := p.fetchHomeCurrentWeek(fetchCtx, client)
+		if err != nil {
+			return homeWeekInfo{}, err
+		}
+		if cw == 0 && tw == 0 {
+			return homeWeekInfo{}, errors.New("empty home week info")
+		}
+		return homeWeekInfo{CurrentWeek: cw, TotalWeeks: tw}, nil
+	})
 }
 
 // EncodeSessionLogin reproduces Qiangzhi's loginajax() scode#sxh interleaving algorithm
@@ -186,7 +252,7 @@ func (p *Provider) Login(ctx context.Context, spec config.SchoolSpec, req model.
 		return auth.SessionClaims{}, nil, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Upstream login endpoint returned unexpected HTTP status", nil)
 	}
 
-	doc, parseErr := html.Parse(strings.NewReader(res.Text()))
+	doc, parseErr := html.Parse(bytes.NewReader(res.Bytes))
 	showMsg := ""
 	if parseErr == nil {
 		if msgNode := parser.FindElementByID(doc, "", "showMsg"); msgNode != nil {
@@ -209,7 +275,7 @@ func (p *Provider) Login(ctx context.Context, spec config.SchoolSpec, req model.
 	if isCredentialMessage(showMsg) {
 		return auth.SessionClaims{}, nil, model.NewAPIError(http.StatusUnauthorized, "INVALID_CREDENTIALS", showMsg, nil)
 	}
-	if isLoginPage(res.URL, doc, res.Text()) {
+	if isLoginPage(res.URL, doc, res.Bytes) {
 		if showMsg != "" {
 			return auth.SessionClaims{}, nil, model.NewAPIError(http.StatusUnauthorized, "INVALID_CREDENTIALS", showMsg, nil)
 		}
@@ -229,7 +295,7 @@ func (p *Provider) Login(ctx context.Context, spec config.SchoolSpec, req model.
 		School:    spec.ID,
 		StudentID: req.Account,
 	}
-	if spec.HasCapability("profile") {
+	if !req.SkipProfile && spec.HasCapability("profile") {
 		if fetched, pErr := p.fetchProfileWithClient(ctx, client, spec, req.Account); pErr == nil {
 			profile = &fetched
 		}
@@ -246,18 +312,15 @@ func (p *Provider) FetchTerms(ctx context.Context, spec config.SchoolSpec, claim
 }
 
 func (p *Provider) fetchTermsWithClient(ctx context.Context, client *httpclient.Client, spec config.SchoolSpec) (model.TermsResponse, error) {
-	rawHTML, err := p.fetchScheduleHTML(ctx, client, spec, "", "")
+	_, doc, err := p.fetchSchedulePage(ctx, client, spec, "", "")
 	if err != nil {
 		return model.TermsResponse{}, err
 	}
-	doc, err := html.Parse(strings.NewReader(rawHTML))
-	if err != nil {
-		return model.TermsResponse{}, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Failed to parse schedule page HTML", err)
-	}
-	terms, selected := extractTermOptions(doc, spec.TermPattern)
+	terms, selected := extractTermOptions(doc, spec)
 	if terms == nil {
 		terms = []model.TermMeta{}
 	}
+	p.setCachedCurrentTerm(spec.BaseURL, selected)
 	return model.TermsResponse{
 		CurrentTermID: selected,
 		Terms:         terms,
@@ -271,19 +334,22 @@ func (p *Provider) FetchSchedule(ctx context.Context, spec config.SchoolSpec, cl
 	}
 
 	reqTerm := strings.TrimSpace(termID)
-	firstHTML, err := p.fetchScheduleHTML(ctx, client, spec, reqTerm, "")
+	firstHTML, firstDoc, err := p.fetchSchedulePage(ctx, client, spec, reqTerm, "")
 	if err != nil {
 		return model.ScheduleResponse{}, err
 	}
 	lastSchedAt := time.Now()
-	firstDoc, err := html.Parse(strings.NewReader(firstHTML))
-	if err != nil {
-		return model.ScheduleResponse{}, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Failed to parse schedule HTML", err)
-	}
 
-	available, selected := extractTermOptions(firstDoc, spec.TermPattern)
+	available, selected := extractTermOptions(firstDoc, spec)
 	if available == nil {
 		available = []model.TermMeta{}
+	}
+	baseKey := strings.TrimRight(strings.TrimSpace(spec.BaseURL), "/")
+	if reqTerm == "" {
+		p.setCachedCurrentTerm(spec.BaseURL, selected)
+		if cached, ok := p.classFormCache.Get("cform|" + baseKey); ok && selected != "" && cached.SelectedTerm != selected {
+			p.classFormCache.Delete("cform|" + baseKey)
+		}
 	}
 	modeID := selectedOptionValue(firstDoc, "kbjcmsid")
 	firstTermID := firstNonEmpty(reqTerm, selected)
@@ -297,14 +363,18 @@ func (p *Provider) FetchSchedule(ctx context.Context, spec config.SchoolSpec, cl
 
 	fetchAll := strings.EqualFold(strings.TrimSpace(scope), "all")
 	minSortKey := 0
-	if fetchAll && spec.HasCapability("profile") {
-		if prof, pErr := p.fetchProfileWithClient(ctx, client, spec, claims.Account); pErr == nil {
-			if enrollYear := extractEnrollmentYear(prof.Grade, claims.Account); enrollYear > 0 {
-				minTerm := fmt.Sprintf("%04d-%04d-1", enrollYear-1, enrollYear)
-				minSortKey = config.SemesterSortKey(minTerm)
+	if fetchAll {
+		enrollYear := extractEnrollmentYear("", claims.Account)
+		if enrollYear == 0 && spec.HasCapability("profile") {
+			if _, yr, pErr := p.fetchProfileWithEnrollYear(ctx, client, spec, claims.Account); pErr == nil {
+				enrollYear = extractEnrollmentYear(yr, claims.Account)
+			} else if isUnauthorizedErr(pErr) {
+				return model.ScheduleResponse{}, pErr
 			}
-		} else if apiErr, ok := pErr.(*model.APIError); ok && apiErr.HTTPStatus == http.StatusUnauthorized {
-			return model.ScheduleResponse{}, pErr
+		}
+		if enrollYear > 0 {
+			minTerm := fmt.Sprintf("%04d-%04d-1", enrollYear-1, enrollYear)
+			minSortKey = config.SemesterSortKey(minTerm)
 		}
 	}
 
@@ -332,9 +402,22 @@ func (p *Provider) FetchSchedule(ctx context.Context, spec config.SchoolSpec, cl
 		termNames[t.TermID] = t.Name
 	}
 
+	firstCurWeek := extractCurrentWeek(firstDoc, firstHTML)
 	homeCurWeek, homeTotalWeeks := 0, 0
-	if spec.HasCapability("teaching_progress") && reqTerm == "" {
-		homeCurWeek, homeTotalWeeks, _ = p.fetchHomeCurrentWeek(ctx, client)
+	if reqTerm == "" {
+		if firstCurWeek > 0 {
+			p.homeWeekCache.Set("homeWeek|"+baseKey, homeWeekInfo{
+				CurrentWeek: firstCurWeek,
+				TotalWeeks:  spec.DefaultWeeks,
+			}, cache.UntilNextShanghaiMidnight(time.Now(), homeWeekMaxTTL))
+		} else if spec.HasCapability("teaching_progress") {
+			hw, hwErr := p.getHomeCurrentWeek(ctx, client, spec)
+			if isUnauthorizedErr(hwErr) {
+				return model.ScheduleResponse{}, hwErr
+			}
+			homeCurWeek = hw.CurrentWeek
+			homeTotalWeeks = hw.TotalWeeks
+		}
 	}
 
 	todayUTC, _ := time.Parse("2006-01-02", time.Now().In(shanghaiLoc).Format("2006-01-02"))
@@ -349,20 +432,16 @@ func (p *Provider) FetchSchedule(ctx context.Context, spec config.SchoolSpec, cl
 			if err := sleepWithContext(ctx, scheduleRequestInterval-time.Since(lastSchedAt)); err != nil {
 				return model.ScheduleResponse{}, model.NewAPIError(http.StatusGatewayTimeout, "UPSTREAM_TIMEOUT", "Schedule fetch canceled", err)
 			}
-			termHTML, err := p.fetchScheduleHTML(ctx, client, spec, tid, modeID)
+			termHTML, parsedDoc, err := p.fetchSchedulePage(ctx, client, spec, tid, modeID)
 			lastSchedAt = time.Now()
 			if err != nil {
 				if fetchAll && len(targetTerms) > 1 {
-					if apiErr, ok := err.(*model.APIError); ok && apiErr.HTTPStatus == http.StatusUnauthorized {
+					if isUnauthorizedErr(err) {
 						return model.ScheduleResponse{}, err
 					}
 					continue
 				}
 				return model.ScheduleResponse{}, err
-			}
-			parsedDoc, pErr := html.Parse(strings.NewReader(termHTML))
-			if pErr != nil {
-				continue
 			}
 			doc = parsedDoc
 			rawTermHTML = termHTML
@@ -385,13 +464,15 @@ func (p *Provider) FetchSchedule(ctx context.Context, spec config.SchoolSpec, cl
 		startDate := ""
 		endDate := ""
 		calWeeks := 0
-		calHTML, cErr := p.fetchCalendarHTML(ctx, client, spec, tid)
+		bounds, cErr := p.fetchCalendarBounds(ctx, client, spec, tid)
 		if cErr != nil {
-			if apiErr, ok := cErr.(*model.APIError); ok && apiErr.HTTPStatus == http.StatusUnauthorized {
+			if isUnauthorizedErr(cErr) {
 				return model.ScheduleResponse{}, cErr
 			}
-		} else if calDoc, dErr := html.Parse(strings.NewReader(calHTML)); dErr == nil {
-			startDate, endDate, calWeeks = parser.CalendarBoundsFromDOM(calDoc, spec.DefaultSunday0)
+		} else {
+			startDate = bounds.StartDate
+			endDate = bounds.EndDate
+			calWeeks = bounds.MaxWeeks
 		}
 
 		if fetchAll && len(targetTerms) > 1 && len(courses) == 0 && len(unscheduled) == 0 && startDate == "" {
@@ -405,7 +486,11 @@ func (p *Provider) FetchSchedule(ctx context.Context, spec config.SchoolSpec, cl
 		}
 		isCurrentSelected := reqTerm == "" && (tid == selected || tid == activeTerm)
 		if isCurrentSelected {
-			currentWeek = extractCurrentWeek(doc, rawTermHTML)
+			if tid == firstTermID {
+				currentWeek = firstCurWeek
+			} else {
+				currentWeek = extractCurrentWeek(doc, rawTermHTML)
+			}
 			if currentWeek == 0 && homeCurWeek > 0 {
 				currentWeek = homeCurWeek
 			}
@@ -427,7 +512,7 @@ func (p *Provider) FetchSchedule(ctx context.Context, spec config.SchoolSpec, cl
 			CurrentWeek:       currentWeek,
 			TotalWeeks:        parser.MaxWeek(courses, baseWeeks),
 			TimeSlots:         slots,
-			MergeableSections: config.MergeableSections(slots),
+			MergeableSections: spec.PrecomputedMergeableSections(),
 		})
 		allCourses = append(allCourses, courses...)
 		allUnscheduled = append(allUnscheduled, unscheduled...)
@@ -527,7 +612,7 @@ func restoreClient(spec config.SchoolSpec, claims auth.SessionClaims) (*httpclie
 	return client, nil
 }
 
-func (p *Provider) fetchScheduleHTML(ctx context.Context, client *httpclient.Client, spec config.SchoolSpec, termID, modeID string) (string, error) {
+func (p *Provider) fetchSchedulePage(ctx context.Context, client *httpclient.Client, spec config.SchoolSpec, termID, modeID string) ([]byte, *html.Node, error) {
 	fields := url.Values{}
 	fields.Set("zc", "")
 	fields.Set("sfFD", "1")
@@ -540,44 +625,60 @@ func (p *Provider) fetchScheduleHTML(ctx context.Context, client *httpclient.Cli
 	}
 	res, err := client.PostForm(ctx, spec.SchedulePath, fields, nil)
 	if err != nil {
-		return "", err
+		return nil, nil, err
 	}
 	if res.Status == http.StatusUnauthorized {
-		return "", model.NewAPIError(http.StatusUnauthorized, "SESSION_EXPIRED", "Upstream school session expired", nil)
+		return nil, nil, model.NewAPIError(http.StatusUnauthorized, "SESSION_EXPIRED", "Upstream school session expired", nil)
 	}
 	if res.Status < 200 || res.Status >= 300 {
-		return "", model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Upstream schedule endpoint returned unexpected HTTP status", nil)
+		return nil, nil, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Upstream schedule endpoint returned unexpected HTTP status", nil)
 	}
-	body := res.Text()
-	doc, parseErr := html.Parse(strings.NewReader(body))
-	if parseErr == nil && isLoginPage(res.URL, doc, body) {
-		return "", model.NewAPIError(http.StatusUnauthorized, "SESSION_EXPIRED", "Upstream school session expired", nil)
+	doc, parseErr := html.Parse(bytes.NewReader(res.Bytes))
+	if parseErr != nil {
+		return nil, nil, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Failed to parse schedule page HTML", parseErr)
 	}
-	if strings.Contains(body, "操作系统过于频繁") {
-		return "", model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Upstream school portal rate-limited the request", nil)
+	if isLoginPage(res.URL, doc, res.Bytes) {
+		return nil, nil, model.NewAPIError(http.StatusUnauthorized, "SESSION_EXPIRED", "Upstream school session expired", nil)
 	}
-	return body, nil
+	if bytes.Contains(res.Bytes, []byte("操作系统过于频繁")) {
+		return nil, nil, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Upstream school portal rate-limited the request", nil)
+	}
+	return res.Bytes, doc, nil
 }
 
-func (p *Provider) fetchCalendarHTML(ctx context.Context, client *httpclient.Client, spec config.SchoolSpec, termID string) (string, error) {
-	fields := url.Values{}
-	fields.Set("xnxq01id", termID)
-	res, err := client.PostForm(ctx, spec.CalendarPath, fields, nil)
-	if err != nil {
-		return "", err
-	}
-	if res.Status == http.StatusUnauthorized {
-		return "", model.NewAPIError(http.StatusUnauthorized, "SESSION_EXPIRED", "Upstream school session expired", nil)
-	}
-	if res.Status < 200 || res.Status >= 300 {
-		return "", model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Upstream calendar endpoint returned unexpected HTTP status", nil)
-	}
-	body := res.Text()
-	doc, parseErr := html.Parse(strings.NewReader(body))
-	if parseErr == nil && isLoginPage(res.URL, doc, body) {
-		return "", model.NewAPIError(http.StatusUnauthorized, "SESSION_EXPIRED", "Upstream school session expired", nil)
-	}
-	return body, nil
+func (p *Provider) fetchCalendarBounds(ctx context.Context, client *httpclient.Client, spec config.SchoolSpec, termID string) (calendarBounds, error) {
+	tid := strings.TrimSpace(termID)
+	key := "cal|" + strings.TrimRight(strings.TrimSpace(spec.BaseURL), "/") + "|" + tid
+	return p.calCache.GetOrFetch(ctx, key, calendarBoundsTTL, func(fetchCtx context.Context) (calendarBounds, error) {
+		fields := url.Values{}
+		fields.Set("xnxq01id", tid)
+		res, err := client.PostForm(fetchCtx, spec.CalendarPath, fields, nil)
+		if err != nil {
+			return calendarBounds{}, err
+		}
+		if res.Status == http.StatusUnauthorized {
+			return calendarBounds{}, model.NewAPIError(http.StatusUnauthorized, "SESSION_EXPIRED", "Upstream school session expired", nil)
+		}
+		if res.Status < 200 || res.Status >= 300 {
+			return calendarBounds{}, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Upstream calendar endpoint returned unexpected HTTP status", nil)
+		}
+		calDoc, parseErr := html.Parse(bytes.NewReader(res.Bytes))
+		if parseErr != nil {
+			return calendarBounds{}, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Failed to parse calendar HTML", parseErr)
+		}
+		if isLoginPage(res.URL, calDoc, res.Bytes) {
+			return calendarBounds{}, model.NewAPIError(http.StatusUnauthorized, "SESSION_EXPIRED", "Upstream school session expired", nil)
+		}
+		startDate, endDate, maxWeeks := parser.CalendarBoundsFromDOM(calDoc, spec.DefaultSunday0)
+		if startDate == "" && maxWeeks == 0 {
+			return calendarBounds{}, errors.New("empty calendar bounds")
+		}
+		return calendarBounds{
+			StartDate: startDate,
+			EndDate:   endDate,
+			MaxWeeks:  maxWeeks,
+		}, nil
+	})
 }
 
 type headerCol struct {
@@ -681,7 +782,14 @@ func ParseScheduleTableDOM(doc *html.Node, spec config.SchoolSpec, termID string
 			}
 			blocks := parser.FindElements(entry.cell, "div", "kbcontent")
 			for _, block := range blocks {
-				if parser.TextContent(block) == "" {
+				blockText := parser.TextContent(block)
+				if blockText == "" {
+					continue
+				}
+				if !strings.Contains(blockText, "-----") {
+					if c, ok := parseCourseNode(block, termID, entry.weekday, fallbackSections); ok {
+						courses = append(courses, c)
+					}
 					continue
 				}
 				inner := innerHTML(block)
@@ -927,6 +1035,17 @@ func parseCourseChunkHTML(chunkHTML string, termID string, weekday int, fallback
 	if err != nil {
 		return model.CourseItem{}, false
 	}
+	div := parser.FindElements(doc, "div", "")
+	if len(div) == 0 {
+		return model.CourseItem{}, false
+	}
+	return parseCourseNode(div[0], termID, weekday, fallbackSections)
+}
+
+func parseCourseNode(container *html.Node, termID string, weekday int, fallbackSections []int) (model.CourseItem, bool) {
+	if container == nil {
+		return model.CourseItem{}, false
+	}
 
 	var name, rawID, teacher, weeksRaw, location, altName string
 
@@ -978,51 +1097,49 @@ func parseCourseChunkHTML(chunkHTML string, termID string, weekday int, fallback
 			walkMeta(c)
 		}
 	}
-	walkMeta(doc)
+	walkMeta(container)
 
 	// Extract direct text / untitled inline course name sitting before metadata elements.
-	if div := parser.FindElements(doc, "div", ""); len(div) > 0 {
-		hasTypedMeta := false
-		for c := div[0].FirstChild; c != nil; c = c.NextSibling {
-			if c.Type == html.ElementNode && (strings.EqualFold(c.Data, "font") || strings.EqualFold(c.Data, "span")) && parser.Attr(c, "title") != "" && !strings.Contains(parser.Attr(c, "title"), "通知单") {
-				hasTypedMeta = true
-				break
-			}
+	hasTypedMeta := false
+	for c := container.FirstChild; c != nil; c = c.NextSibling {
+		if c.Type == html.ElementNode && (strings.EqualFold(c.Data, "font") || strings.EqualFold(c.Data, "span")) && parser.Attr(c, "title") != "" && !strings.Contains(parser.Attr(c, "title"), "通知单") {
+			hasTypedMeta = true
+			break
 		}
-		var headText strings.Builder
-		for c := div[0].FirstChild; c != nil; c = c.NextSibling {
-			if c.Type == html.CommentNode {
+	}
+	var headText strings.Builder
+	for c := container.FirstChild; c != nil; c = c.NextSibling {
+		if c.Type == html.CommentNode {
+			continue
+		}
+		if c.Type == html.ElementNode {
+			if strings.EqualFold(c.Data, "script") || strings.EqualFold(c.Data, "style") || strings.EqualFold(c.Data, "a") {
 				continue
 			}
-			if c.Type == html.ElementNode {
-				if strings.EqualFold(c.Data, "script") || strings.EqualFold(c.Data, "style") || strings.EqualFold(c.Data, "a") {
-					continue
-				}
-				if strings.EqualFold(c.Data, "font") || strings.EqualFold(c.Data, "span") {
-					title := parser.Attr(c, "title")
-					attrName := parser.Attr(c, "name")
-					if (title != "" || attrName != "") && parser.CleanText(headText.String()) != "" {
-						break
-					}
-					continue
-				}
-			}
-			if c.Type == html.ElementNode && strings.EqualFold(c.Data, "br") {
-				if parser.CleanText(headText.String()) != "" && !hasTypedMeta {
+			if strings.EqualFold(c.Data, "font") || strings.EqualFold(c.Data, "span") {
+				title := parser.Attr(c, "title")
+				attrName := parser.Attr(c, "name")
+				if (title != "" || attrName != "") && parser.CleanText(headText.String()) != "" {
 					break
 				}
 				continue
 			}
-			txt := parser.TextContent(c)
-			if txt != "" {
-				headText.WriteString(txt)
-				headText.WriteByte(' ')
+		}
+		if c.Type == html.ElementNode && strings.EqualFold(c.Data, "br") {
+			if parser.CleanText(headText.String()) != "" && !hasTypedMeta {
+				break
 			}
+			continue
 		}
-		candidate := parser.CleanText(headText.String())
-		if candidate != "" && !strings.HasPrefix(candidate, "备注") {
-			name = candidate
+		txt := parser.TextContent(c)
+		if txt != "" {
+			headText.WriteString(txt)
+			headText.WriteByte(' ')
 		}
+	}
+	candidate := parser.CleanText(headText.String())
+	if candidate != "" && !strings.HasPrefix(candidate, "备注") {
+		name = candidate
 	}
 
 	if name == "" {
@@ -1060,12 +1177,10 @@ func parseCourseChunkHTML(chunkHTML string, termID string, weekday int, fallback
 	}, true
 }
 
-func extractTermOptions(doc *html.Node, pattern string) ([]model.TermMeta, string) {
-	rePattern := reTermCode
-	if pattern != "" {
-		if compiled, err := regexp.Compile(pattern); err == nil {
-			rePattern = compiled
-		}
+func extractTermOptions(doc *html.Node, spec config.SchoolSpec) ([]model.TermMeta, string) {
+	rePattern := spec.TermRegex()
+	if rePattern == nil {
+		rePattern = reTermCode
 	}
 	selectNode := parser.FindElementByID(doc, "select", "xnxq01id")
 	if selectNode == nil {
@@ -1115,14 +1230,14 @@ func extractTermOptions(doc *html.Node, pattern string) ([]model.TermMeta, strin
 	return terms, selected
 }
 
-func extractCurrentWeek(doc *html.Node, rawHTML string) int {
+func extractCurrentWeek(doc *html.Node, rawHTML []byte) int {
 	if val := selectedOptionValue(doc, "zc"); val != "" {
 		if n, err := strconv.Atoi(val); err == nil && n > 0 && n <= 60 {
 			return n
 		}
 	}
-	if m := reVarZc.FindStringSubmatch(rawHTML); len(m) == 2 {
-		if n, err := strconv.Atoi(m[1]); err == nil && n > 0 && n <= 60 {
+	if m := reVarZc.FindSubmatch(rawHTML); len(m) == 2 {
+		if n, err := strconv.Atoi(string(m[1])); err == nil && n > 0 && n <= 60 {
 			return n
 		}
 	}
@@ -1187,7 +1302,7 @@ func mergeAdjacentCourses(courses []model.CourseItem) []model.CourseItem {
 	return out
 }
 
-func isLoginPage(finalURL string, doc *html.Node, rawHTML string) bool {
+func isLoginPage(finalURL string, doc *html.Node, rawHTML []byte) bool {
 	if doc != nil {
 		if parser.FindElementByID(doc, "form", "loginForm") != nil || parser.FindElementByID(doc, "input", "userAccount") != nil {
 			return true
@@ -1198,7 +1313,7 @@ func isLoginPage(finalURL string, doc *html.Node, rawHTML string) bool {
 			}
 		}
 	}
-	if strings.Contains(rawHTML, "已被注销登录") {
+	if bytes.Contains(rawHTML, []byte("已被注销登录")) {
 		return true
 	}
 	if strings.Contains(finalURL, "Logon.do") && !strings.Contains(finalURL, "/jsxsd/") {

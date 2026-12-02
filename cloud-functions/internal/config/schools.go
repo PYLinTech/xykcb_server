@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -37,6 +38,10 @@ type SchoolSpec struct {
 	Capabilities       []string
 	DefaultWeeks       int
 	TimeSlots          []model.TimeSlot
+
+	capSet            map[string]struct{}
+	mergeableSections []string
+	termRegex         *regexp.Regexp
 }
 
 var registry = map[string]SchoolSpec{
@@ -45,6 +50,10 @@ var registry = map[string]SchoolSpec{
 		Name: map[string]string{
 			"zh-cn": "湖南工学院",
 			"en":    "Hunan Institute of Technology",
+			"fr":    "Institut de technologie du Hunan",
+			"ru":    "Хунаньский технологический институт",
+			"es":    "Instituto de Tecnología de Hunan",
+			"ar":    "معهد هونان للتكنولوجيا",
 		},
 		Driver:          DriverQZNJWHD,
 		BaseURL:         "https://jw.hnit.edu.cn/njwhd",
@@ -82,6 +91,10 @@ var registry = map[string]SchoolSpec{
 		Name: map[string]string{
 			"zh-cn": "衡阳师范学院",
 			"en":    "Hengyang Normal University",
+			"fr":    "Université normale de Hengyang",
+			"ru":    "Хэнъянский педагогический университет",
+			"es":    "Universidad Normal de Hengyang",
+			"ar":    "جامعة هنغيانغ للمعلمين",
 		},
 		Driver:             DriverQZJXSXD,
 		BaseURL:            "https://hysfjw.hynu.edu.cn",
@@ -129,6 +142,10 @@ var registry = map[string]SchoolSpec{
 		Name: map[string]string{
 			"zh-cn": "南华大学",
 			"en":    "University of South China",
+			"fr":    "Université de Chine du Sud",
+			"ru":    "Университет Южного Китая",
+			"es":    "Universidad del Sur de China",
+			"ar":    "جامعة جنوب الصين",
 		},
 		Driver:             DriverQZJXSXD,
 		BaseURL:            "http://jwzx.usc.edu.cn:8924",
@@ -174,14 +191,56 @@ var registry = map[string]SchoolSpec{
 
 var schoolOrder = []string{"hnit", "hynu", "usc"}
 
+func init() {
+	for id, spec := range registry {
+		caps := make(map[string]struct{}, len(spec.Capabilities))
+		for _, c := range spec.Capabilities {
+			caps[c] = struct{}{}
+		}
+		spec.capSet = caps
+		spec.mergeableSections = MergeableSections(spec.TimeSlots)
+		if spec.TermPattern != "" {
+			if re, err := regexp.Compile(spec.TermPattern); err == nil {
+				spec.termRegex = re
+			}
+		}
+		registry[id] = spec
+	}
+}
+
 // HasCapability reports whether the school supports the named capability.
 func (s SchoolSpec) HasCapability(capability string) bool {
+	if s.capSet != nil {
+		_, ok := s.capSet[capability]
+		return ok
+	}
 	for _, c := range s.Capabilities {
 		if c == capability {
 			return true
 		}
 	}
 	return false
+}
+
+// PrecomputedMergeableSections returns a fresh slice of contiguous period groups for the school.
+func (s SchoolSpec) PrecomputedMergeableSections() []string {
+	if s.mergeableSections != nil {
+		return append([]string(nil), s.mergeableSections...)
+	}
+	return MergeableSections(s.TimeSlots)
+}
+
+// TermRegex returns the precompiled term ID regular expression, or nil if none is configured.
+func (s SchoolSpec) TermRegex() *regexp.Regexp {
+	if s.termRegex != nil {
+		return s.termRegex
+	}
+	if s.TermPattern != "" {
+		if re, err := regexp.Compile(s.TermPattern); err == nil {
+			return re
+		}
+	}
+	return nil
 }
 
 // Lookup returns a school specification by canonical ID.
