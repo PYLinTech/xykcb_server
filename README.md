@@ -64,11 +64,13 @@ xykcb_server/
 
 | 变量名 | 必填 | 说明 |
 |---|---|---|
-| `XYKCB_SESSION_SECRET` | 生产环境必填 | AES-256-GCM 对称密钥源，用于签发与校验 `sessionToken` 和 `challengeToken`（建议 ≥ 32 字节随机串：`openssl rand -hex 32`）。未配置时仅进程内随机生成，跨实例冷启动不可解密。 |
-| `XYKCB_CREDENTIAL_PRIVATE_KEY` | 生产环境必填 | RSA-2048+ 私钥（支持 PKCS#8 / PKCS#1 原文、`\n` 转义单行或 Base64 编码 PEM），用于解密前端加密的 `X-XYKCB-Credential` 与登录请求（生成示例：`openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048`）。 |
-| `XYKCB_REPEATER_URL` / `XYKCB_REPEATER_API_KEY` | 启用小程序桥接时必填 | `XiaoyuRepeater` 中继服务地址与 API Key，用于 `POST/DELETE /api/v1/miniapp/bridge/session`。 |
-| `XYKCB_REPEATER_PUBLIC_WS_URL` / `XYKCB_REPEATER_IDLE_TTL_SECONDS` | 可选 | 对外返回的 `wss://` 中继连接地址与房间空闲 TTL（60–3600 秒，默认 300）。 |
-| `XYKCB_BRIDGE_ALLOWED_ORIGINS` | 可选 | 逗号分隔的允许创建中继房间的浏览器 `Origin` 白名单（支持 `*`；默认 `https://xykcb.pylin.cn,http://localhost,http://127.0.0.1`，本地开发端口通配）。 |
+| `XYKCB_SESSION_SECRET` | **强制必填** | AES-256-GCM 对称密钥源，用于签发与校验 `sessionToken` 和 `challengeToken`（建议 ≥ 32 字节随机串：`openssl rand -hex 32`）。**无默认值与随机兜底**，未配置将直接 `panic` 拒绝启动。 |
+| `XYKCB_CREDENTIAL_PRIVATE_KEY`（或 `_1`..`_8` 分片） | **强制必填** | RSA-2048+ 私钥（支持 PKCS#8 / PKCS#1 PEM 原文、`\n` 转义、Base64 PEM 或 Base64 DER）。针对 EdgeOne 等单变量 1000 字符上限的平台，可改用连续分片 `XYKCB_CREDENTIAL_PRIVATE_KEY_1` + `_2`（最多 `_8`）：`openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -outform DER 2>/dev/null \| base64 \| tr -d '\n' \| fold -w 800`。**无默认值与随机兜底**，未配置、分片断层或格式无效将直接 `panic`。 |
+| `XYKCB_REPEATER_URL` | 启用桥接时必填 | `XiaoyuRepeater` 中继控制面 HTTP(S) 地址，用于创建与关闭房间（无默认值）。 |
+| `XYKCB_REPEATER_API_KEY` | 启用桥接时必填 | `XiaoyuRepeater` 服务 Bearer API Key（无默认值）。 |
+| `XYKCB_REPEATER_PUBLIC_WS_URL` | 启用桥接时必填 | 对外下发的公开 `ws://` / `wss://` 中继地址（如 `wss://repeater.example.com`）。**不做任何默认值或自动推导**，缺省或非法时桥接接口返回 `503 BRIDGE_NOT_CONFIGURED`。 |
+| `XYKCB_BRIDGE_ALLOWED_ORIGINS` | 启用桥接时必填 | 逗号分隔的允许创建中继房间的浏览器 `Origin` 白名单（支持显式填 `*`；本地开发端口通配如 `http://localhost`）。**无默认白名单**，未配置时桥接接口返回 `503 BRIDGE_NOT_CONFIGURED` 且不返回 `Access-Control-Allow-Origin`。 |
+| `XYKCB_REPEATER_IDLE_TTL_SECONDS` | 可选 | 房间空闲 TTL（60–3600 秒，默认 300）。 |
 
 ## API v1 协议规范
 
@@ -126,7 +128,7 @@ cd cloud-functions
 go test -v ./...
 ```
 
-- **EdgeOne Pages 部署**：仓库根目录已包含 [edgeone.json](./edgeone.json)，静态输出目录为 `public`，`cloud-functions/index.go` 通过 `chi.NewRouter()` 触发 EdgeOne Go Framework 模式，将整套模块（含 `internal/...`）编译部署至 `/`（最大执行时长已配置为 `120` 秒）。部署时请在 EdgeOne 控制台注入 `XYKCB_SESSION_SECRET` 与 `XYKCB_CREDENTIAL_PRIVATE_KEY` 环境变量。
+- **EdgeOne Pages 部署**：仓库根目录已包含 [edgeone.json](./edgeone.json)，静态输出目录为 `public`，`cloud-functions/index.go` 通过 `chi.NewRouter()` 触发 EdgeOne Go Framework 模式，将整套模块（含 `internal/...`）编译部署至 `/`（最大执行时长已配置为 `120` 秒）。部署时**必须**在 EdgeOne 控制台注入 `XYKCB_SESSION_SECRET` 与 `XYKCB_CREDENTIAL_PRIVATE_KEY`；如需开启小程序文件桥接，还需同时完整配置 `XYKCB_REPEATER_URL`、`XYKCB_REPEATER_API_KEY`、`XYKCB_REPEATER_PUBLIC_WS_URL` 与 `XYKCB_BRIDGE_ALLOWED_ORIGINS`。
 
 ## 开源许可
 

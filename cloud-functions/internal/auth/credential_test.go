@@ -11,8 +11,21 @@ import (
 	"testing"
 )
 
+func newTestCredentialCipher(t *testing.T) *CredentialCipher {
+	t.Helper()
+	priv, err := rsa.GenerateKey(rand.Reader, minRSAKeyBits)
+	if err != nil {
+		t.Fatalf("generate test RSA key: %v", err)
+	}
+	c, err := NewCredentialCipher(priv)
+	if err != nil {
+		t.Fatalf("construct test CredentialCipher: %v", err)
+	}
+	return c
+}
+
 func TestCredentialCipherRoundTripAndErrors(t *testing.T) {
-	cipher := NewEphemeralCredentialCipher()
+	cipher := newTestCredentialCipher(t)
 	pub := cipher.PublicKey()
 	if pub.Algorithm != "RSA-OAEP-256" || pub.KeyID == "" || !strings.Contains(pub.PublicKey, "BEGIN PUBLIC KEY") {
 		t.Fatalf("unexpected public key metadata: %+v", pub)
@@ -54,7 +67,7 @@ func TestCredentialCipherRoundTripAndErrors(t *testing.T) {
 	}
 
 	// Wrong keyID / key rotation -> 401 CREDENTIAL_KEY_EXPIRED
-	otherCipher := NewEphemeralCredentialCipher()
+	otherCipher := newTestCredentialCipher(t)
 	otherTok, err := otherCipher.Encrypt("hnit", "20240001", `pass"123!`)
 	if err != nil {
 		t.Fatalf("otherCipher.Encrypt failed: %v", err)
@@ -105,12 +118,15 @@ func TestCredentialCipherPEMFormats(t *testing.T) {
 		t.Fatal(err)
 	}
 	pkcs8PEM := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8DER}))
-	pkcs1PEM := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(priv)}))
+	pkcs1DER := x509.MarshalPKCS1PrivateKey(priv)
+	pkcs1PEM := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: pkcs1DER}))
 	escapedPEM := strings.ReplaceAll(pkcs8PEM, "\n", `\n`)
 	b64PEM := base64.StdEncoding.EncodeToString([]byte(pkcs8PEM))
+	b64PKCS8DER := base64.StdEncoding.EncodeToString(pkcs8DER)
+	b64PKCS1DER := base64.StdEncoding.EncodeToString(pkcs1DER)
 
 	var keyIDs []string
-	for _, raw := range []string{pkcs8PEM, pkcs1PEM, escapedPEM, b64PEM} {
+	for _, raw := range []string{pkcs8PEM, pkcs1PEM, escapedPEM, b64PEM, b64PKCS8DER, b64PKCS1DER} {
 		c, err := NewCredentialCipherFromPEM(raw)
 		if err != nil {
 			t.Fatalf("NewCredentialCipherFromPEM failed: %v", err)
@@ -142,5 +158,75 @@ func TestCredentialCipherPEMFormats(t *testing.T) {
 	}
 	if _, err := NewCredentialCipher(small); err == nil {
 		t.Fatal("expected < 2048-bit RSA key to be rejected")
+	}
+}
+
+func TestNewCredentialCipherFromEnvStrict(t *testing.T) {
+	t.Setenv("XYKCB_CREDENTIAL_PRIVATE_KEY", "")
+	for _, k := range []string{
+		"XYKCB_CREDENTIAL_PRIVATE_KEY_1",
+		"XYKCB_CREDENTIAL_PRIVATE_KEY_2",
+		"XYKCB_CREDENTIAL_PRIVATE_KEY_3",
+		"XYKCB_CREDENTIAL_PRIVATE_KEY_4",
+	} {
+		t.Setenv(k, "")
+	}
+	if _, err := NewCredentialCipherFromEnv(); err == nil {
+		t.Fatal("expected NewCredentialCipherFromEnv to fail when env var is missing")
+	}
+
+	t.Setenv("XYKCB_CREDENTIAL_PRIVATE_KEY", "not-a-pem-key")
+	if _, err := NewCredentialCipherFromEnv(); err == nil {
+		t.Fatal("expected NewCredentialCipherFromEnv to fail on invalid PEM")
+	}
+
+	priv, err := rsa.GenerateKey(rand.Reader, minRSAKeyBits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkcs8DER, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemStr := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8DER}))
+	derB64 := base64.StdEncoding.EncodeToString(pkcs8DER)
+
+	t.Setenv("XYKCB_CREDENTIAL_PRIVATE_KEY", pemStr)
+	cPEM, err := NewCredentialCipherFromEnv()
+	if err != nil {
+		t.Fatalf("expected raw PEM env to succeed, got: %v", err)
+	}
+
+	t.Setenv("XYKCB_CREDENTIAL_PRIVATE_KEY", base64.StdEncoding.EncodeToString([]byte(pemStr)))
+	cB64, err := NewCredentialCipherFromEnv()
+	if err != nil {
+		t.Fatalf("expected base64 PEM env to succeed, got: %v", err)
+	}
+	if cPEM.KeyID() != cB64.KeyID() {
+		t.Fatalf("expected matching keyID across PEM and base64 PEM: %s vs %s", cPEM.KeyID(), cB64.KeyID())
+	}
+
+	// Conflict when both single and split env vars are set
+	t.Setenv("XYKCB_CREDENTIAL_PRIVATE_KEY_1", derB64[:800])
+	if _, err := NewCredentialCipherFromEnv(); err == nil {
+		t.Fatal("expected conflict error when both single and _1 are set")
+	}
+
+	// Split raw PKCS#8 DER base64 across _1 + _2 (each <= 800 chars, under EdgeOne 1000-char limit)
+	t.Setenv("XYKCB_CREDENTIAL_PRIVATE_KEY", "")
+	t.Setenv("XYKCB_CREDENTIAL_PRIVATE_KEY_1", derB64[:800])
+	t.Setenv("XYKCB_CREDENTIAL_PRIVATE_KEY_2", derB64[800:])
+	cSplit, err := NewCredentialCipherFromEnv()
+	if err != nil {
+		t.Fatalf("expected split PKCS#8 DER base64 env vars to succeed, got: %v", err)
+	}
+	if cSplit.KeyID() != cPEM.KeyID() {
+		t.Fatalf("expected matching keyID across split DER and full PEM: %s vs %s", cSplit.KeyID(), cPEM.KeyID())
+	}
+
+	// Gap (_2 set without _1) must fail
+	t.Setenv("XYKCB_CREDENTIAL_PRIVATE_KEY_1", "")
+	if _, err := NewCredentialCipherFromEnv(); err == nil {
+		t.Fatal("expected error when XYKCB_CREDENTIAL_PRIVATE_KEY_1 is missing before _2")
 	}
 }

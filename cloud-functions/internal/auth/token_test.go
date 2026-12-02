@@ -73,3 +73,28 @@ func TestSessionTokenRoundTripAndIsolation(t *testing.T) {
 		t.Fatal("expected oversized token to be rejected")
 	}
 }
+
+func TestNewCodecFromEnvRequiresSecret(t *testing.T) {
+	t.Setenv("XYKCB_SESSION_SECRET", "")
+	if _, err := NewCodecFromEnv(); err == nil {
+		t.Fatal("expected NewCodecFromEnv to fail when XYKCB_SESSION_SECRET is empty")
+	}
+
+	t.Setenv("XYKCB_SESSION_SECRET", "   ")
+	if _, err := NewCodecFromEnv(); err == nil {
+		t.Fatal("expected NewCodecFromEnv to fail when XYKCB_SESSION_SECRET is whitespace")
+	}
+
+	t.Setenv("XYKCB_SESSION_SECRET", "explicit-production-secret-123456")
+	codec, err := NewCodecFromEnv()
+	if err != nil {
+		t.Fatalf("expected NewCodecFromEnv to succeed, got: %v", err)
+	}
+	tok, _, err := codec.SealSession(SessionClaims{School: "hnit", Account: "20240001"})
+	if err != nil {
+		t.Fatalf("SealSession failed: %v", err)
+	}
+	if _, err := codec.OpenSession(tok); err != nil {
+		t.Fatalf("OpenSession failed: %v", err)
+	}
+}

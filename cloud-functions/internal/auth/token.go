@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log/slog"
 	"net/http"
 	"os"
 	"strings"
@@ -69,20 +68,23 @@ var (
 	defaultCodec *Codec
 )
 
-// DefaultCodec returns the process-wide token codec configured from XYKCB_SESSION_SECRET.
+// NewCodecFromEnv creates a Codec strictly from XYKCB_SESSION_SECRET.
+func NewCodecFromEnv() (*Codec, error) {
+	secret := strings.TrimSpace(os.Getenv("XYKCB_SESSION_SECRET"))
+	if secret == "" {
+		return nil, errors.New("XYKCB_SESSION_SECRET environment variable is required")
+	}
+	return NewCodec(secret), nil
+}
+
+// DefaultCodec returns the process-wide token codec strictly configured from XYKCB_SESSION_SECRET.
 func DefaultCodec() *Codec {
 	defaultOnce.Do(func() {
-		secret := strings.TrimSpace(os.Getenv("XYKCB_SESSION_SECRET"))
-		var key [32]byte
-		if secret == "" {
-			if _, err := io.ReadFull(rand.Reader, key[:]); err != nil {
-				panic("failed to generate ephemeral session secret: " + err.Error())
-			}
-			slog.Warn("XYKCB_SESSION_SECRET is not set; using ephemeral key unsuitable for multi-instance Cloud Functions")
-		} else {
-			key = sha256.Sum256([]byte(secret))
+		codec, err := NewCodecFromEnv()
+		if err != nil {
+			panic(err)
 		}
-		defaultCodec = mustNewCodec(key[:])
+		defaultCodec = codec
 	})
 	return defaultCodec
 }

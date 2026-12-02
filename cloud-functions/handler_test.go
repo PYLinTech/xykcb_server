@@ -4,8 +4,12 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/aes"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"image"
 	"image/color"
 	"image/png"
@@ -68,10 +72,34 @@ func makeTestPNG(t *testing.T) []byte {
 	return buf.Bytes()
 }
 
+func newTestRSAKey(t *testing.T) (*rsa.PrivateKey, string) {
+	t.Helper()
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate test RSA key: %v", err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		t.Fatalf("marshal test RSA key: %v", err)
+	}
+	pemStr := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))
+	return priv, pemStr
+}
+
+func newTestCredentialCipher(t *testing.T) *auth.CredentialCipher {
+	t.Helper()
+	priv, _ := newTestRSAKey(t)
+	c, err := auth.NewCredentialCipher(priv)
+	if err != nil {
+		t.Fatalf("construct test CredentialCipher: %v", err)
+	}
+	return c
+}
+
 func newMockTestHandler(t *testing.T, hnitURL, hynuURL, uscURL string) http.Handler {
 	t.Helper()
 	codec := auth.NewCodec("integration-test-secret")
-	credCipher := auth.NewEphemeralCredentialCipher()
+	credCipher := newTestCredentialCipher(t)
 	reg := providers.NewRegistry(map[config.DriverType]providers.Provider{
 		config.DriverQZNJWHD: qznjwhd.New(codec),
 		config.DriverQZJXSXD: qzjsxsd.New(codec),
@@ -438,7 +466,7 @@ func TestHNitEndToEnd(t *testing.T) {
 	}
 
 	// Credential encrypted under rotated/other key -> 401 CREDENTIAL_KEY_EXPIRED
-	otherCred, _ := auth.NewEphemeralCredentialCipher().Encrypt("hnit", "20240001", "wrong")
+	otherCred, _ := newTestCredentialCipher(t).Encrypt("hnit", "20240001", "wrong")
 	rotatedRR := doJSONReq(t, h, http.MethodPost, "/api/v1/auth/login", "", model.LoginRequest{
 		EncryptedCredential: otherCred,
 	})
@@ -1199,7 +1227,7 @@ func TestAutoReloginOnSessionExpiry(t *testing.T) {
 		defer timeMu.Unlock()
 		return now
 	})
-	credCipher := auth.NewEphemeralCredentialCipher()
+	credCipher := newTestCredentialCipher(t)
 	reg := providers.NewRegistry(map[config.DriverType]providers.Provider{
 		config.DriverQZNJWHD: qznjwhd.New(codec),
 		config.DriverQZJXSXD: qzjsxsd.New(codec),
@@ -1242,7 +1270,7 @@ func TestAutoReloginOnSessionExpiry(t *testing.T) {
 	}
 
 	// 2. Valid Bearer token WITH rotated/other-key X-XYKCB-Credential -> immediate 401 CREDENTIAL_KEY_EXPIRED without calling upstream
-	otherCred, _ := auth.NewEphemeralCredentialCipher().Encrypt("hnit", "20240001", "secret123")
+	otherCred, _ := newTestCredentialCipher(t).Encrypt("hnit", "20240001", "secret123")
 	meBeforeBadCred := meCalls.Load()
 	badCredRR := doAuthReq(t, h, http.MethodGet, "/api/v1/me", oldTok, otherCred, nil)
 	if badCredRR.Code != http.StatusUnauthorized || !strings.Contains(badCredRR.Body.String(), `"CREDENTIAL_KEY_EXPIRED"`) {
@@ -1390,6 +1418,9 @@ func TestRouterMiddlewareAndEdgeCases(t *testing.T) {
 	}
 
 	// Root chi framework router entrypoint and ServeFixedRoute
+	_, testPrivPEM := newTestRSAKey(t)
+	t.Setenv("XYKCB_SESSION_SECRET", "router-test-session-secret-32bytes!!")
+	t.Setenv("XYKCB_CREDENTIAL_PRIVATE_KEY", testPrivPEM)
 	appRouter := newAppRouter()
 	rootReq := httptest.NewRequest(http.MethodGet, "/health", nil)
 	rootRR := httptest.NewRecorder()
@@ -2381,8 +2412,12 @@ func TestQZNJWHDIdleClassroomsFiltersOccupiedOverlap(t *testing.T) {
 }
 
 func TestMiniappBridgeSessionHandler(t *testing.T) {
+	credCipher := newTestCredentialCipher(t)
+
 	// 1. Unconfigured bridge returns 503 BRIDGE_NOT_CONFIGURED.
-	disabledHandler := api.NewHandler(api.Dependencies{})
+	disabledHandler := api.NewHandler(api.Dependencies{
+		CredentialCipher: credCipher,
+	})
 	rrDisabled := doJSONReq(t, disabledHandler, http.MethodPost, "/api/v1/miniapp/bridge/session", "", nil)
 	if rrDisabled.Code != http.StatusServiceUnavailable || !strings.Contains(rrDisabled.Body.String(), "BRIDGE_NOT_CONFIGURED") {
 		t.Fatalf("expected 503 BRIDGE_NOT_CONFIGURED, got %d %s", rrDisabled.Code, rrDisabled.Body.String())
@@ -2409,13 +2444,51 @@ func TestMiniappBridgeSessionHandler(t *testing.T) {
 	}))
 	defer repeater.Close()
 
-	h := api.NewHandler(api.Dependencies{
+	// Missing BridgeAllowedOrigins -> 503 BRIDGE_NOT_CONFIGURED and no wildcard ACAO.
+	noOriginsHandler := api.NewHandler(api.Dependencies{
+		CredentialCipher: credCipher,
 		Bridge: bridge.NewClient(bridge.Config{
 			RepeaterURL: repeater.URL,
 			APIKey:      "xr_handler_test",
 			PublicWSURL: "wss://relay.example.com",
 			CloseSecret: []byte("handler-secret"),
 		}),
+	})
+	reqNoOrigins := httptest.NewRequest(http.MethodPost, "/api/v1/miniapp/bridge/session", nil)
+	reqNoOrigins.Header.Set("Origin", "https://xykcb.pylin.cn")
+	rrNoOrigins := httptest.NewRecorder()
+	noOriginsHandler.ServeHTTP(rrNoOrigins, reqNoOrigins)
+	if rrNoOrigins.Code != http.StatusServiceUnavailable || !strings.Contains(rrNoOrigins.Body.String(), "BRIDGE_NOT_CONFIGURED") {
+		t.Fatalf("expected 503 BRIDGE_NOT_CONFIGURED when BridgeAllowedOrigins missing, got %d %s", rrNoOrigins.Code, rrNoOrigins.Body.String())
+	}
+	if acao := rrNoOrigins.Header().Get("Access-Control-Allow-Origin"); acao != "" {
+		t.Fatalf("expected empty ACAO when BridgeAllowedOrigins missing, got %q", acao)
+	}
+
+	// Missing PublicWSURL -> 503 BRIDGE_NOT_CONFIGURED.
+	noWSHandler := api.NewHandler(api.Dependencies{
+		CredentialCipher: credCipher,
+		Bridge: bridge.NewClient(bridge.Config{
+			RepeaterURL: repeater.URL,
+			APIKey:      "xr_handler_test",
+			CloseSecret: []byte("handler-secret"),
+		}),
+		BridgeAllowedOrigins: []string{"*"},
+	})
+	rrNoWS := doJSONReq(t, noWSHandler, http.MethodPost, "/api/v1/miniapp/bridge/session", "", nil)
+	if rrNoWS.Code != http.StatusServiceUnavailable || !strings.Contains(rrNoWS.Body.String(), "BRIDGE_NOT_CONFIGURED") {
+		t.Fatalf("expected 503 BRIDGE_NOT_CONFIGURED when PublicWSURL missing, got %d %s", rrNoWS.Code, rrNoWS.Body.String())
+	}
+
+	h := api.NewHandler(api.Dependencies{
+		CredentialCipher: credCipher,
+		Bridge: bridge.NewClient(bridge.Config{
+			RepeaterURL: repeater.URL,
+			APIKey:      "xr_handler_test",
+			PublicWSURL: "wss://relay.example.com",
+			CloseSecret: []byte("handler-secret"),
+		}),
+		BridgeAllowedOrigins: []string{"*"},
 	})
 
 	// GET is disallowed
@@ -2456,6 +2529,7 @@ func TestMiniappBridgeSessionHandler(t *testing.T) {
 
 	// 3. Origin restriction and per-IP rate limiting on POST /api/v1/miniapp/bridge/session.
 	protected := api.NewHandler(api.Dependencies{
+		CredentialCipher: credCipher,
 		Bridge: bridge.NewClient(bridge.Config{
 			RepeaterURL: repeater.URL,
 			APIKey:      "xr_handler_test",

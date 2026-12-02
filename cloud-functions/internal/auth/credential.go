@@ -12,7 +12,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net/http"
 	"os"
 	"strings"
@@ -22,10 +21,11 @@ import (
 )
 
 const (
-	credentialPrefix    = "xykcb-cred1."
-	credentialAlgorithm = "RSA-OAEP-256"
-	maxCredentialLength = 4096
-	minRSAKeyBits       = 2048
+	credentialPrefix      = "xykcb-cred1."
+	credentialAlgorithm   = "RSA-OAEP-256"
+	maxCredentialLength   = 4096
+	minRSAKeyBits         = 2048
+	maxCredentialKeyParts = 8
 )
 
 // CredentialPayload is the JSON plaintext sealed inside an RSA-OAEP-256 encrypted credential.
@@ -48,40 +48,74 @@ var (
 	defaultCredentialCipher *CredentialCipher
 )
 
-// DefaultCredentialCipher returns the process-wide CredentialCipher configured from XYKCB_CREDENTIAL_PRIVATE_KEY.
+// NewCredentialCipherFromEnv creates a CredentialCipher strictly from XYKCB_CREDENTIAL_PRIVATE_KEY
+// or contiguous split parts XYKCB_CREDENTIAL_PRIVATE_KEY_1..XYKCB_CREDENTIAL_PRIVATE_KEY_8.
+func NewCredentialCipherFromEnv() (*CredentialCipher, error) {
+	single := strings.TrimSpace(os.Getenv("XYKCB_CREDENTIAL_PRIVATE_KEY"))
+	parts := make([]string, maxCredentialKeyParts+1)
+	lastSet := 0
+	for i := 1; i <= maxCredentialKeyParts; i++ {
+		val := strings.TrimSpace(os.Getenv(fmt.Sprintf("XYKCB_CREDENTIAL_PRIVATE_KEY_%d", i)))
+		parts[i] = val
+		if val != "" {
+			lastSet = i
+		}
+	}
+
+	if single != "" && lastSet > 0 {
+		return nil, errors.New("cannot set both XYKCB_CREDENTIAL_PRIVATE_KEY and XYKCB_CREDENTIAL_PRIVATE_KEY_1..N")
+	}
+	if single == "" && lastSet == 0 {
+		return nil, errors.New("XYKCB_CREDENTIAL_PRIVATE_KEY (or XYKCB_CREDENTIAL_PRIVATE_KEY_1..N) environment variable is required")
+	}
+
+	raw := single
+	if raw == "" {
+		var sb strings.Builder
+		for i := 1; i <= lastSet; i++ {
+			if parts[i] == "" {
+				return nil, fmt.Errorf("missing XYKCB_CREDENTIAL_PRIVATE_KEY_%d before XYKCB_CREDENTIAL_PRIVATE_KEY_%d", i, lastSet)
+			}
+			sb.WriteString(parts[i])
+		}
+		raw = sb.String()
+	}
+
+	cipher, err := NewCredentialCipherFromPEM(raw)
+	if err != nil {
+		return nil, fmt.Errorf("invalid XYKCB_CREDENTIAL_PRIVATE_KEY: %w", err)
+	}
+	return cipher, nil
+}
+
+// DefaultCredentialCipher returns the process-wide CredentialCipher strictly configured from XYKCB_CREDENTIAL_PRIVATE_KEY
+// or XYKCB_CREDENTIAL_PRIVATE_KEY_1..N.
 func DefaultCredentialCipher() *CredentialCipher {
 	defaultCredentialOnce.Do(func() {
-		raw := strings.TrimSpace(os.Getenv("XYKCB_CREDENTIAL_PRIVATE_KEY"))
-		if raw == "" {
-			slog.Warn("XYKCB_CREDENTIAL_PRIVATE_KEY is not set; using ephemeral RSA-2048 key unsuitable for multi-instance Cloud Functions")
-			defaultCredentialCipher = NewEphemeralCredentialCipher()
-			return
-		}
-		cipher, err := NewCredentialCipherFromPEM(raw)
+		cipher, err := NewCredentialCipherFromEnv()
 		if err != nil {
-			slog.Error("invalid XYKCB_CREDENTIAL_PRIVATE_KEY; falling back to ephemeral RSA-2048 key", "error", err)
-			defaultCredentialCipher = NewEphemeralCredentialCipher()
-			return
+			panic(err)
 		}
 		defaultCredentialCipher = cipher
 	})
 	return defaultCredentialCipher
 }
 
-// NewEphemeralCredentialCipher generates a fresh 2048-bit RSA keypair (for dev/tests or unconfigured processes).
-func NewEphemeralCredentialCipher() *CredentialCipher {
-	priv, err := rsa.GenerateKey(rand.Reader, minRSAKeyBits)
-	if err != nil {
-		panic("failed to generate ephemeral RSA key: " + err.Error())
+func parseRSAPrivateKeyDER(der []byte) (*rsa.PrivateKey, error) {
+	if parsed, err := x509.ParsePKCS8PrivateKey(der); err == nil {
+		k, ok := parsed.(*rsa.PrivateKey)
+		if !ok {
+			return nil, errors.New("PKCS#8 key is not an RSA private key")
+		}
+		return k, nil
 	}
-	c, err := NewCredentialCipher(priv)
-	if err != nil {
-		panic(err)
+	if k, err := x509.ParsePKCS1PrivateKey(der); err == nil {
+		return k, nil
 	}
-	return c
+	return nil, errors.New("failed to parse PKCS#8 or PKCS#1 DER RSA private key")
 }
 
-// NewCredentialCipherFromPEM parses a PKCS#8 or PKCS#1 RSA private key from raw PEM, escaped-newline PEM, or base64-encoded PEM.
+// NewCredentialCipherFromPEM parses a PKCS#8 or PKCS#1 RSA private key from raw PEM, escaped-newline PEM, base64-encoded PEM, or base64-encoded DER.
 func NewCredentialCipherFromPEM(raw string) (*CredentialCipher, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -107,6 +141,23 @@ func NewCredentialCipherFromPEM(raw string) (*CredentialCipher, error) {
 		}
 	}
 	if block == nil {
+		if !strings.Contains(trimmed, "-----BEGIN ") {
+			compact := strings.Map(func(r rune) rune {
+				if r == ' ' || r == '\t' || r == '\r' || r == '\n' {
+					return -1
+				}
+				return r
+			}, trimmed)
+			decoded, err := base64.StdEncoding.DecodeString(compact)
+			if err != nil {
+				decoded, err = base64.RawStdEncoding.DecodeString(compact)
+			}
+			if err == nil {
+				if rsaPriv, derErr := parseRSAPrivateKeyDER(decoded); derErr == nil {
+					return NewCredentialCipher(rsaPriv)
+				}
+			}
+		}
 		return nil, errors.New("failed to decode PEM private key")
 	}
 
@@ -129,16 +180,11 @@ func NewCredentialCipherFromPEM(raw string) (*CredentialCipher, error) {
 		}
 		rsaPriv = k
 	default:
-		if parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes); err == nil {
-			if k, ok := parsed.(*rsa.PrivateKey); ok {
-				rsaPriv = k
-			}
-		} else if k, err := x509.ParsePKCS1PrivateKey(block.Bytes); err == nil {
-			rsaPriv = k
-		}
-		if rsaPriv == nil {
+		k, err := parseRSAPrivateKeyDER(block.Bytes)
+		if err != nil {
 			return nil, fmt.Errorf("unsupported PEM block type %q", block.Type)
 		}
+		rsaPriv = k
 	}
 
 	return NewCredentialCipher(rsaPriv)

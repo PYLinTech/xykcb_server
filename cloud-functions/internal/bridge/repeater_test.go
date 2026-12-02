@@ -130,4 +130,61 @@ func TestCreateAndCloseSession(t *testing.T) {
 	if !errors.As(err, &apiErr) || apiErr.HTTPStatus != http.StatusServiceUnavailable || !strings.Contains(apiErr.Code, "BRIDGE_NOT_CONFIGURED") {
 		t.Fatalf("expected 503 BRIDGE_NOT_CONFIGURED, got %v", err)
 	}
+
+	// Missing PublicWSURL (even when RepeaterURL and APIKey are set) must be disabled and must not derive WS URL.
+	noWSURL := NewClient(Config{
+		RepeaterURL: repeater.URL,
+		APIKey:      "xr_test_secret_key",
+		CloseSecret: []byte("close-secret-123456"),
+	})
+	if noWSURL.Enabled() {
+		t.Fatalf("expected client without PublicWSURL to be disabled")
+	}
+	callsBefore := createCalls.Load()
+	_, err = noWSURL.CreateSession(context.Background())
+	if !errors.As(err, &apiErr) || apiErr.HTTPStatus != http.StatusServiceUnavailable || apiErr.Code != "BRIDGE_NOT_CONFIGURED" {
+		t.Fatalf("expected 503 BRIDGE_NOT_CONFIGURED when PublicWSURL missing, got %v", err)
+	}
+	if createCalls.Load() != callsBefore {
+		t.Fatalf("expected no upstream call when PublicWSURL missing, got %d", createCalls.Load()-callsBefore)
+	}
+
+	// Invalid PublicWSURL scheme must be rejected.
+	badWSURL := NewClient(Config{
+		RepeaterURL: repeater.URL,
+		APIKey:      "xr_test_secret_key",
+		PublicWSURL: "https://relay.example.com",
+		CloseSecret: []byte("close-secret-123456"),
+	})
+	if badWSURL.Enabled() {
+		t.Fatalf("expected client with non-ws/wss PublicWSURL to be disabled")
+	}
+	_, err = badWSURL.CreateSession(context.Background())
+	if !errors.As(err, &apiErr) || apiErr.HTTPStatus != http.StatusServiceUnavailable || apiErr.Code != "BRIDGE_NOT_CONFIGURED" {
+		t.Fatalf("expected 503 BRIDGE_NOT_CONFIGURED when PublicWSURL has invalid scheme, got %v", err)
+	}
+}
+
+func TestLoadConfigFromEnvDoesNotDerivePublicWSURL(t *testing.T) {
+	t.Setenv("XYKCB_REPEATER_URL", "https://repeater.example.com/")
+	t.Setenv("XYKCB_REPEATER_API_KEY", "xr_key_123")
+	t.Setenv("XYKCB_REPEATER_PUBLIC_WS_URL", "")
+	t.Setenv("XYKCB_SESSION_SECRET", "session-secret-123")
+
+	cfg := LoadConfigFromEnv()
+	if cfg.PublicWSURL != "" {
+		t.Fatalf("expected empty PublicWSURL without derivation, got %q", cfg.PublicWSURL)
+	}
+	if NewClient(cfg).Enabled() {
+		t.Fatalf("expected client loaded without XYKCB_REPEATER_PUBLIC_WS_URL to be disabled")
+	}
+
+	t.Setenv("XYKCB_REPEATER_PUBLIC_WS_URL", "wss://ws.repeater.example.com/")
+	cfgWithWS := LoadConfigFromEnv()
+	if cfgWithWS.PublicWSURL != "wss://ws.repeater.example.com" {
+		t.Fatalf("unexpected PublicWSURL: %q", cfgWithWS.PublicWSURL)
+	}
+	if !NewClient(cfgWithWS).Enabled() {
+		t.Fatalf("expected client with explicit PublicWSURL to be enabled")
+	}
 }

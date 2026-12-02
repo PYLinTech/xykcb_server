@@ -133,9 +133,9 @@ func NewClient(cfg Config) *Client {
 	}
 }
 
-// Enabled reports whether repeater URL and API key are configured.
+// Enabled reports whether repeater URL, API key, and public WebSocket URL are configured.
 func (c *Client) Enabled() bool {
-	return c != nil && c.cfg.RepeaterURL != "" && c.cfg.APIKey != ""
+	return c != nil && c.cfg.RepeaterURL != "" && c.cfg.APIKey != "" && isValidPublicWSURL(c.cfg.PublicWSURL)
 }
 
 // CreateSession provisions a 2-participant token-authenticated relay room in XiaoyuRepeater.
@@ -220,7 +220,6 @@ func (c *Client) CreateSession(ctx context.Context) (*Session, error) {
 			IdleTTLSeconds int    `json:"idle_ttl_seconds"`
 		} `json:"room"`
 		WSPath string `json:"ws_path"`
-		WSURL  string `json:"ws_url"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil || parsed.Room.ID == "" {
 		return nil, model.NewAPIError(http.StatusBadGateway, "BRIDGE_UPSTREAM_ERROR", "Invalid repeater room response", nil)
@@ -230,9 +229,9 @@ func (c *Client) CreateSession(ctx context.Context) (*Session, error) {
 	if wsPath == "" {
 		wsPath = "/v1/rooms/" + parsed.Room.ID + "/ws"
 	}
-	wsURL := c.resolveWSURL(wsPath, parsed.WSURL)
+	wsURL := c.resolveWSURL(wsPath)
 	if wsURL == "" {
-		return nil, model.NewAPIError(http.StatusBadGateway, "BRIDGE_UPSTREAM_ERROR", "Repeater returned empty WebSocket URL", nil)
+		return nil, model.NewAPIError(http.StatusServiceUnavailable, "BRIDGE_NOT_CONFIGURED", "Invalid public WebSocket URL configuration", nil)
 	}
 
 	idleTTL := parsed.Room.IdleTTLSeconds
@@ -284,30 +283,23 @@ func (c *Client) CloseSession(ctx context.Context, roomID, closeToken string) er
 	return model.NewAPIError(http.StatusBadGateway, "BRIDGE_UPSTREAM_ERROR", "Repeater failed to close room", nil)
 }
 
-func (c *Client) resolveWSURL(wsPath, upstreamWSURL string) string {
+func isValidPublicWSURL(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	pub, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	return (strings.EqualFold(pub.Scheme, "ws") || strings.EqualFold(pub.Scheme, "wss")) && pub.Host != ""
+}
+
+func (c *Client) resolveWSURL(wsPath string) string {
+	if !isValidPublicWSURL(c.cfg.PublicWSURL) {
+		return ""
+	}
 	normalizedPath := "/" + strings.TrimLeft(wsPath, "/")
-	if c.cfg.PublicWSURL != "" {
-		if pub, err := url.Parse(c.cfg.PublicWSURL); err == nil && (strings.EqualFold(pub.Scheme, "ws") || strings.EqualFold(pub.Scheme, "wss")) && pub.Host != "" {
-			return strings.TrimRight(c.cfg.PublicWSURL, "/") + normalizedPath
-		}
-	}
-	if upstreamWSURL != "" {
-		if up, err := url.Parse(upstreamWSURL); err == nil && (strings.EqualFold(up.Scheme, "ws") || strings.EqualFold(up.Scheme, "wss")) && up.Host != "" {
-			if strings.HasPrefix(c.cfg.RepeaterURL, "https://") && strings.EqualFold(up.Scheme, "ws") {
-				up.Scheme = "wss"
-			}
-			return up.String()
-		}
-	}
-	if base, err := url.Parse(c.cfg.RepeaterURL); err == nil && base.Host != "" {
-		scheme := "ws"
-		if strings.EqualFold(base.Scheme, "https") {
-			scheme = "wss"
-		}
-		basePath := strings.TrimRight(base.Path, "/")
-		return scheme + "://" + base.Host + basePath + normalizedPath
-	}
-	return ""
+	return strings.TrimRight(c.cfg.PublicWSURL, "/") + normalizedPath
 }
 
 func (c *Client) signCloseToken(roomID string) string {

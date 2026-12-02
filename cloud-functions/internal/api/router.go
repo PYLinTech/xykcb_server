@@ -74,7 +74,7 @@ var (
 func loadBridgeAllowedOriginsFromEnv() []string {
 	raw := strings.TrimSpace(os.Getenv("XYKCB_BRIDGE_ALLOWED_ORIGINS"))
 	if raw == "" {
-		return []string{"https://xykcb.pylin.cn", "http://localhost", "http://127.0.0.1"}
+		return nil
 	}
 	parts := strings.Split(raw, ",")
 	out := make([]string, 0, len(parts))
@@ -85,9 +85,46 @@ func loadBridgeAllowedOriginsFromEnv() []string {
 		}
 	}
 	if len(out) == 0 {
-		return []string{"https://xykcb.pylin.cn", "http://localhost", "http://127.0.0.1"}
+		return nil
 	}
 	return out
+}
+
+func validatePartialBridgeEnv(bridgeClient *bridge.Client, allowedOrigins []string) {
+	repeaterURL := strings.TrimSpace(os.Getenv("XYKCB_REPEATER_URL"))
+	apiKey := strings.TrimSpace(os.Getenv("XYKCB_REPEATER_API_KEY"))
+	publicWSURL := strings.TrimSpace(os.Getenv("XYKCB_REPEATER_PUBLIC_WS_URL"))
+	rawOrigins := strings.TrimSpace(os.Getenv("XYKCB_BRIDGE_ALLOWED_ORIGINS"))
+
+	anySet := repeaterURL != "" || apiKey != "" || publicWSURL != "" || rawOrigins != ""
+	if !anySet {
+		return
+	}
+
+	var issues []string
+	if repeaterURL == "" {
+		issues = append(issues, "XYKCB_REPEATER_URL(missing)")
+	} else if u, err := url.Parse(repeaterURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		issues = append(issues, "XYKCB_REPEATER_URL(invalid)")
+	}
+	if apiKey == "" {
+		issues = append(issues, "XYKCB_REPEATER_API_KEY(missing)")
+	}
+	if publicWSURL == "" {
+		issues = append(issues, "XYKCB_REPEATER_PUBLIC_WS_URL(missing)")
+	} else if bridgeClient == nil || !bridgeClient.Enabled() {
+		if repeaterURL != "" && apiKey != "" {
+			issues = append(issues, "XYKCB_REPEATER_PUBLIC_WS_URL(invalid)")
+		} else if pu, err := url.Parse(publicWSURL); err != nil || (!strings.EqualFold(pu.Scheme, "ws") && !strings.EqualFold(pu.Scheme, "wss")) || pu.Host == "" {
+			issues = append(issues, "XYKCB_REPEATER_PUBLIC_WS_URL(invalid)")
+		}
+	}
+	if len(allowedOrigins) == 0 {
+		issues = append(issues, "XYKCB_BRIDGE_ALLOWED_ORIGINS(missing)")
+	}
+	if len(issues) > 0 {
+		slog.Error("miniapp bridge is partially configured and disabled; missing or invalid env vars", "issues", strings.Join(issues, ", "))
+	}
 }
 
 // NewDefaultHandler constructs (and caches) the production HTTP handler for Cloud Functions.
@@ -95,6 +132,9 @@ func NewDefaultHandler() http.Handler {
 	defaultHandlerOnce.Do(func() {
 		codec := auth.DefaultCodec()
 		credCipher := auth.DefaultCredentialCipher()
+		bridgeClient := bridge.DefaultClient()
+		allowedOrigins := loadBridgeAllowedOriginsFromEnv()
+		validatePartialBridgeEnv(bridgeClient, allowedOrigins)
 		reg := providers.NewRegistry(map[config.DriverType]providers.Provider{
 			config.DriverQZNJWHD: qznjwhd.New(codec),
 			config.DriverQZJXSXD: qzjsxsd.New(codec),
@@ -105,8 +145,8 @@ func NewDefaultHandler() http.Handler {
 			LookupSchool:         config.Lookup,
 			ListSchools:          config.ListSummaries,
 			Registry:             reg,
-			Bridge:               bridge.DefaultClient(),
-			BridgeAllowedOrigins: loadBridgeAllowedOriginsFromEnv(),
+			Bridge:               bridgeClient,
+			BridgeAllowedOrigins: allowedOrigins,
 		})
 	})
 	return defaultHandlerInst
@@ -133,7 +173,7 @@ func ServeFixedRoute(routePath string, w http.ResponseWriter, r *http.Request) {
 // NewHandler creates an HTTP handler backed by the provided dependencies.
 func NewHandler(deps Dependencies) http.Handler {
 	if deps.CredentialCipher == nil {
-		deps.CredentialCipher = auth.NewEphemeralCredentialCipher()
+		panic("api.NewHandler requires non-nil CredentialCipher")
 	}
 	var schools []model.SchoolSummary
 	if deps.ListSchools != nil {
@@ -1106,7 +1146,10 @@ func originMatchesPattern(rawOrigin, pattern string) bool {
 }
 
 func (s *server) isOriginAllowed(rawOrigin string) bool {
-	if len(s.deps.BridgeAllowedOrigins) == 0 || containsWildcardOrigin(s.deps.BridgeAllowedOrigins) {
+	if len(s.deps.BridgeAllowedOrigins) == 0 {
+		return false
+	}
+	if containsWildcardOrigin(s.deps.BridgeAllowedOrigins) {
 		return true
 	}
 	for _, p := range s.deps.BridgeAllowedOrigins {
@@ -1118,7 +1161,10 @@ func (s *server) isOriginAllowed(rawOrigin string) bool {
 }
 
 func (s *server) isBridgeCallerAuthorized(r *http.Request) bool {
-	if len(s.deps.BridgeAllowedOrigins) == 0 || containsWildcardOrigin(s.deps.BridgeAllowedOrigins) {
+	if len(s.deps.BridgeAllowedOrigins) == 0 {
+		return false
+	}
+	if containsWildcardOrigin(s.deps.BridgeAllowedOrigins) {
 		return true
 	}
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
@@ -1146,7 +1192,11 @@ func (s *server) isBridgeCallerAuthorized(r *http.Request) bool {
 func (s *server) setBridgeCORSHeaders(w http.ResponseWriter, r *http.Request) {
 	h := w.Header()
 	setCORSCommonHeaders(h)
-	if len(s.deps.BridgeAllowedOrigins) == 0 || containsWildcardOrigin(s.deps.BridgeAllowedOrigins) {
+	if len(s.deps.BridgeAllowedOrigins) == 0 {
+		h.Add("Vary", "Origin")
+		return
+	}
+	if containsWildcardOrigin(s.deps.BridgeAllowedOrigins) {
 		h.Set("Access-Control-Allow-Origin", "*")
 		return
 	}
@@ -1234,9 +1284,15 @@ func (s *server) allowBridgeCreate(r *http.Request) bool {
 	return true
 }
 
+const bridgeNotConfiguredMsg = "Mini program file bridge requires XYKCB_REPEATER_URL, XYKCB_REPEATER_API_KEY, XYKCB_REPEATER_PUBLIC_WS_URL, and XYKCB_BRIDGE_ALLOWED_ORIGINS"
+
+func (s *server) isBridgeConfigured() bool {
+	return s.deps.Bridge != nil && s.deps.Bridge.Enabled() && len(s.deps.BridgeAllowedOrigins) > 0
+}
+
 func (s *server) handleMiniappBridgeCreate(w http.ResponseWriter, r *http.Request) {
-	if s.deps.Bridge == nil || !s.deps.Bridge.Enabled() {
-		writeError(w, r, model.NewAPIError(http.StatusServiceUnavailable, "BRIDGE_NOT_CONFIGURED", "Mini program file bridge is not configured", nil))
+	if !s.isBridgeConfigured() {
+		writeError(w, r, model.NewAPIError(http.StatusServiceUnavailable, "BRIDGE_NOT_CONFIGURED", bridgeNotConfiguredMsg, nil))
 		return
 	}
 	if !s.isBridgeCallerAuthorized(r) {
@@ -1256,8 +1312,8 @@ func (s *server) handleMiniappBridgeCreate(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *server) handleMiniappBridgeDelete(w http.ResponseWriter, r *http.Request) {
-	if s.deps.Bridge == nil || !s.deps.Bridge.Enabled() {
-		writeError(w, r, model.NewAPIError(http.StatusServiceUnavailable, "BRIDGE_NOT_CONFIGURED", "Mini program file bridge is not configured", nil))
+	if !s.isBridgeConfigured() {
+		writeError(w, r, model.NewAPIError(http.StatusServiceUnavailable, "BRIDGE_NOT_CONFIGURED", bridgeNotConfiguredMsg, nil))
 		return
 	}
 	var req struct {
