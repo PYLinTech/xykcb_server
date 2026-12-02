@@ -1,12 +1,20 @@
-package handler
+package main
 
 import (
+	"log"
 	"net/http"
+
+	"github.com/go-chi/chi/v5"
 
 	"xykcb-server/internal/api"
 )
 
-// Handler serves the root health endpoint for Tencent EdgeOne Go Cloud Functions.
-func Handler(w http.ResponseWriter, r *http.Request) {
-	api.NewDefaultHandler().ServeHTTP(w, r)
+func newAppRouter() http.Handler {
+	r := chi.NewRouter()
+	r.Handle("/*", api.NewDefaultHandler())
+	return r
+}
+
+func main() {
+	log.Fatal(http.ListenAndServe(":9000", newAppRouter()))
 }

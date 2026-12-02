@@ -1,4 +1,4 @@
-package handler
+package main
 
 import (
 	"bytes"
@@ -1389,12 +1389,27 @@ func TestRouterMiddlewareAndEdgeCases(t *testing.T) {
 		t.Fatalf("expected 302 to /404.html, got %d %s", browserRR.Code, browserRR.Header().Get("Location"))
 	}
 
-	// Root entrypoint Handler and ServeFixedRoute (simulating mount-prefix stripping)
+	// Root chi framework router entrypoint and ServeFixedRoute
+	appRouter := newAppRouter()
 	rootReq := httptest.NewRequest(http.MethodGet, "/health", nil)
 	rootRR := httptest.NewRecorder()
-	Handler(rootRR, rootReq)
+	appRouter.ServeHTTP(rootRR, rootReq)
 	if rootRR.Code != http.StatusOK || !strings.Contains(rootRR.Body.String(), `"healthy"`) {
-		t.Fatalf("unexpected root Handler /health response: %d %s", rootRR.Code, rootRR.Body.String())
+		t.Fatalf("unexpected appRouter /health response: %d %s", rootRR.Code, rootRR.Body.String())
+	}
+
+	pubKeyReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/public-key", nil)
+	pubKeyRR := httptest.NewRecorder()
+	appRouter.ServeHTTP(pubKeyRR, pubKeyReq)
+	if pubKeyRR.Code != http.StatusOK || !strings.Contains(pubKeyRR.Body.String(), `"publicKey"`) {
+		t.Fatalf("unexpected appRouter /api/v1/auth/public-key response: %d %s", pubKeyRR.Code, pubKeyRR.Body.String())
+	}
+
+	optReq := httptest.NewRequest(http.MethodOptions, "/api/v1/auth/login", nil)
+	optRR := httptest.NewRecorder()
+	appRouter.ServeHTTP(optRR, optReq)
+	if optRR.Code != http.StatusNoContent {
+		t.Fatalf("unexpected appRouter OPTIONS /api/v1/auth/login response: %d", optRR.Code)
 	}
 
 	strippedReq := httptest.NewRequest(http.MethodGet, "/", nil)

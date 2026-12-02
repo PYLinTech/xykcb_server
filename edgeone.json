@@ -2,8 +2,6 @@
   "name": "xykcb-server",
   "outputDirectory": "public",
   "cloudFunctions": {
-    "go": {
-      "maxDuration": 120
-    }
+    "maxDuration": 120
   }
 }

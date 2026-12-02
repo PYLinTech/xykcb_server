@@ -5,10 +5,10 @@ Contact: PYLinTech@163.com
 
 ## 项目简介
 
-`xykcb-server` 是小雨课程表（v5）的官方后端服务，基于 **Go 1.23** 与 **腾讯云 EdgeOne Pages Go Cloud Functions** 构建。系统采用**无状态、零数据库**架构，提供统一规范的 RESTful JSON API（`/api/v1/...`）、多高校教务协议适配、加密会话认证、自动静默续期，以及微信小程序与 WebView 之间的数据桥接控制面。
+`xykcb-server` 是小雨课程表（v5）的官方后端服务，基于 **Go 1.24** 与 **腾讯云 EdgeOne Pages Go Cloud Functions（chi Framework 模式）** 构建。系统采用**无状态、零数据库**架构，提供统一规范的 RESTful JSON API（`/api/v1/...`）、多高校教务协议适配、加密会话认证、自动静默续期，以及微信小程序与 WebView 之间的数据桥接控制面。
 
 - **零明文凭据落盘**：用户账号密码经前端公钥加密后随请求头实时传输，仅在内存中解密使用，服务端不保存任何用户账号数据或登录历史日志。
-- **单外部依赖核心**：`cloud-functions/go.mod` 仅依赖 Go 标准库与 `golang.org/x/net`，冷启动轻量快速。
+- **轻量依赖核心**：`cloud-functions/go.mod` 仅依赖 `github.com/go-chi/chi/v5`、`golang.org/x/net` 与 Go 标准库，冷启动轻量快速。
 
 ## 核心特性
 
@@ -34,32 +34,15 @@ Contact: PYLinTech@163.com
 
 ```text
 xykcb_server/
-├── edgeone.json                                # EdgeOne Pages 构建与 Go Cloud Functions 配置（超时 120s）
+├── edgeone.json                                # EdgeOne Pages 构建与 Cloud Functions 配置（cloudFunctions.maxDuration: 120）
 ├── public/
 │   └── 404.html                                # 非 API HTML 访问回退页
 ├── .env.example                                # 环境变量示例与密钥生成说明
 ├── LICENSE / NOTICE                            # Apache 2.0 许可与声明
 └── cloud-functions/
-    ├── go.mod / go.sum                         # Go 1.23 模块定义（依赖 golang.org/x/net）
-    ├── index.go                                # 根路径（/）Cloud Function 入口
+    ├── go.mod / go.sum                         # Go 1.24 模块定义（go-chi/chi/v5 + golang.org/x/net）
+    ├── index.go                                # EdgeOne Go Framework (chi) 统一根入口
     ├── handler_test.go                         # 全链路路由、认证、自动重登与多校集成测试
-    ├── health/index.go                         # GET/HEAD /health
-    ├── api/v1/                                 # EdgeOne 文件路由入口（每条 v1 接口独立 index.go）
-    │   ├── health/index.go
-    │   ├── schools/index.go
-    │   ├── auth/{public-key,captcha,login}/index.go
-    │   ├── me/index.go
-    │   ├── terms/index.go
-    │   ├── schedule/index.go
-    │   ├── grades/index.go
-    │   ├── social-grades/index.go
-    │   ├── exams/index.go
-    │   ├── training-plan/index.go
-    │   ├── teaching-progress/index.go
-    │   ├── academic-warnings/index.go
-    │   ├── textbooks/index.go
-    │   ├── classrooms/{meta,idle}/index.go
-    │   └── miniapp/bridge/session/index.go
     └── internal/
         ├── api/                                # 路由分发、CORS/Recovery/强制刷新中间件、单飞重登与错误序列化
         ├── auth/                               # AES-256-GCM Token 编解码与 RSA-OAEP-256 凭据加解密
@@ -135,7 +118,7 @@ xykcb_server/
 
 ## 本地测试与部署
 
-- **环境要求**：Go `1.23+`
+- **环境要求**：Go `1.24+`
 - **运行完整单元测试与集成测试**：
 
 ```bash
@@ -143,7 +126,7 @@ cd cloud-functions
 go test -v ./...
 ```
 
-- **EdgeOne Pages 部署**：仓库根目录已包含 [edgeone.json](./edgeone.json)，静态输出目录为 `public`，`cloud-functions/` 下的各入口文件会自动部署为 Go Cloud Functions（最大执行时长已配置为 `120` 秒）。部署时请在 EdgeOne 控制台注入 `XYKCB_SESSION_SECRET` 与 `XYKCB_CREDENTIAL_PRIVATE_KEY` 环境变量。
+- **EdgeOne Pages 部署**：仓库根目录已包含 [edgeone.json](./edgeone.json)，静态输出目录为 `public`，`cloud-functions/index.go` 通过 `chi.NewRouter()` 触发 EdgeOne Go Framework 模式，将整套模块（含 `internal/...`）编译部署至 `/`（最大执行时长已配置为 `120` 秒）。部署时请在 EdgeOne 控制台注入 `XYKCB_SESSION_SECRET` 与 `XYKCB_CREDENTIAL_PRIVATE_KEY` 环境变量。
 
 ## 开源许可
 
