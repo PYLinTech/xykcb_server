@@ -1417,6 +1417,23 @@ func TestRouterMiddlewareAndEdgeCases(t *testing.T) {
 		t.Fatalf("expected 302 to /404.html, got %d %s", browserRR.Code, browserRR.Header().Get("Location"))
 	}
 
+	// Root "/" is not a health endpoint: HTML redirects to /404.html, non-HTML returns 404 NOT_FOUND.
+	rootHTMLReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	rootHTMLReq.Header.Set("Accept", "text/html,application/xhtml+xml")
+	rootHTMLRR := httptest.NewRecorder()
+	h.ServeHTTP(rootHTMLRR, rootHTMLReq)
+	if rootHTMLRR.Code != http.StatusFound || rootHTMLRR.Header().Get("Location") != "/404.html" {
+		t.Fatalf("expected GET / with Accept:text/html to return 302 /404.html, got %d %s", rootHTMLRR.Code, rootHTMLRR.Header().Get("Location"))
+	}
+	rootJSONRR := doJSONReq(t, h, http.MethodGet, "/", "", nil)
+	if rootJSONRR.Code != http.StatusNotFound || !strings.Contains(rootJSONRR.Body.String(), `"NOT_FOUND"`) {
+		t.Fatalf("expected GET / JSON request to return 404 NOT_FOUND, got %d %s", rootJSONRR.Code, rootJSONRR.Body.String())
+	}
+	v1HealthRR := doJSONReq(t, h, http.MethodGet, "/api/v1/health", "", nil)
+	if v1HealthRR.Code != http.StatusOK || !strings.Contains(v1HealthRR.Body.String(), `"healthy"`) {
+		t.Fatalf("expected /api/v1/health 200 healthy, got %d %s", v1HealthRR.Code, v1HealthRR.Body.String())
+	}
+
 	// Root chi framework router entrypoint and ServeFixedRoute
 	_, testPrivPEM := newTestRSAKey(t)
 	t.Setenv("XYKCB_SESSION_SECRET", "router-test-session-secret-32bytes!!")

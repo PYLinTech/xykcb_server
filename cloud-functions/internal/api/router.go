@@ -278,7 +278,7 @@ func (s *server) route(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch path {
-	case "/", "/health", "/api/v1/health":
+	case "/health", "/api/v1/health":
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			writeMethodNotAllowed(w, r)
 			return
