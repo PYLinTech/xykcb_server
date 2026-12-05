@@ -26,7 +26,25 @@ const (
 	minIdleTTLSeconds     = 60
 	maxIdleTTLSeconds     = 3600
 	httpTimeout           = 8 * time.Second
+	maxRepeaterCreateBody = 1 << 20
+	maxRepeaterCloseDrain = 128 << 10
 )
+
+var (
+	rateLimitRetryWindow   = 30 * time.Second
+	rateLimitRetryInterval = 1 * time.Second
+)
+
+// SetRateLimitRetryForTest overrides the 429 retry window/interval and returns a restore callback.
+func SetRateLimitRetryForTest(window, interval time.Duration) func() {
+	prevWin, prevInt := rateLimitRetryWindow, rateLimitRetryInterval
+	rateLimitRetryWindow = window
+	rateLimitRetryInterval = interval
+	return func() {
+		rateLimitRetryWindow = prevWin
+		rateLimitRetryInterval = prevInt
+	}
+}
 
 // Config configures the XiaoyuRepeater control-plane HTTP client.
 type Config struct {
@@ -191,27 +209,58 @@ func (c *Client) CreateSession(ctx context.Context) (*Session, error) {
 		return nil, model.NewAPIError(http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to encode repeater request", nil)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.RepeaterURL+"/v1/rooms", bytes.NewReader(bodyBytes))
-	if err != nil {
-		return nil, model.NewAPIError(http.StatusBadGateway, "BRIDGE_UPSTREAM_ERROR", "Failed to build repeater request", nil)
-	}
-	req.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
-	req.Header.Set("Content-Type", "application/json")
+	var (
+		raw            []byte
+		rateLimitStart time.Time
+	)
+	for {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.RepeaterURL+"/v1/rooms", bytes.NewReader(bodyBytes))
+		if err != nil {
+			return nil, model.NewAPIError(http.StatusBadGateway, "BRIDGE_UPSTREAM_ERROR", "Failed to build repeater request", nil)
+		}
+		req.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
+		req.Header.Set("Content-Type", "application/json")
 
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return nil, model.NewAPIError(http.StatusBadGateway, "BRIDGE_UPSTREAM_ERROR", "Failed to reach repeater service", nil)
-	}
-	defer resp.Body.Close()
+		resp, err := c.http.Do(req)
+		if err != nil {
+			return nil, model.NewAPIError(http.StatusBadGateway, "BRIDGE_UPSTREAM_ERROR", "Failed to reach repeater service", nil)
+		}
 
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
-	if resp.StatusCode == http.StatusTooManyRequests {
-		slog.Warn("repeater rate-limited room creation", "status", resp.StatusCode)
-		return nil, model.NewAPIError(http.StatusTooManyRequests, "RATE_LIMITED", "Repeater room creation rate limited", nil)
-	}
-	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
-		slog.Warn("repeater rejected room creation", "status", resp.StatusCode)
-		return nil, model.NewAPIError(http.StatusBadGateway, "BRIDGE_UPSTREAM_ERROR", "Repeater rejected room creation", nil)
+		if resp.StatusCode == http.StatusTooManyRequests {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			if rateLimitStart.IsZero() {
+				rateLimitStart = time.Now()
+			}
+			remaining := rateLimitRetryWindow - time.Since(rateLimitStart)
+			if remaining <= 0 {
+				slog.Warn("repeater rate-limited room creation", "status", resp.StatusCode)
+				return nil, model.NewAPIError(http.StatusTooManyRequests, "RATE_LIMITED", "Repeater room creation rate limited", nil)
+			}
+			wait := rateLimitRetryInterval
+			if wait <= 0 {
+				wait = time.Millisecond
+			}
+			if wait > remaining {
+				wait = remaining
+			}
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, model.NewAPIError(http.StatusGatewayTimeout, "BRIDGE_UPSTREAM_ERROR", "Repeater request canceled", ctx.Err())
+			case <-timer.C:
+			}
+			continue
+		}
+
+		raw, _ = io.ReadAll(io.LimitReader(resp.Body, maxRepeaterCreateBody))
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+			slog.Warn("repeater rejected room creation", "status", resp.StatusCode)
+			return nil, model.NewAPIError(http.StatusBadGateway, "BRIDGE_UPSTREAM_ERROR", "Repeater rejected room creation", nil)
+		}
+		break
 	}
 
 	var parsed struct {
@@ -275,7 +324,7 @@ func (c *Client) CloseSession(ctx context.Context, roomID, closeToken string) er
 		return model.NewAPIError(http.StatusBadGateway, "BRIDGE_UPSTREAM_ERROR", "Failed to reach repeater service", nil)
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 32<<10))
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxRepeaterCloseDrain))
 
 	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotFound {
 		return nil

@@ -15,7 +15,7 @@ Contact: PYLinTech@163.com
   - **需验证码学校**：自动拉取新验证码并返回 `428 CAPTCHA_REQUIRED`（`data` 附带验证码图片与 `challengeToken`）。
 - **多高校协议适配**：基于统一 `providers.Provider` 接口抽象，内置 `qznjwhd`（强智移动端 JSON API）与 `qzjsxsd`（强智 PC 端 HTML/JSP）双协议驱动。
 - **缓存与传输优化**：响应体 `≥ 1 KiB` 自动启用 Gzip 压缩；`/health`、`/schools`、`/auth/public-key` 支持 ETag / `304 Not Modified`；校历与教学周等公共数据支持进程内 TTL 缓存（支持 `?refresh=1` 或请求头 `X-XYKCB-Refresh: 1` 强制刷新）。
-- **小程序文件桥接**：对接 `XiaoyuRepeater` 提供一次性加密中继房间的创建与销毁接口，支持 `Origin` 白名单校验与 IP / 全局限流。
+- **小程序文件桥接**：对接 `XiaoyuRepeater` 提供一次性加密中继房间的创建与销毁接口，支持 `Origin` 白名单校验，上游限流时自动在 30 秒内每秒重试。
 
 ## 支持学校
 
@@ -116,7 +116,7 @@ openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 2>/dev/null | base6
 | `GET /api/v1/textbooks?termId=&q=&course=` | Bearer + Credential | 获取学期教材信息 |
 | `GET /api/v1/classrooms/meta?campusId=&termId=` | Bearer + Credential | 获取空闲教室查询校区与教学楼元数据 |
 | `GET /api/v1/classrooms/idle?date=&startNode=&endNode=&campusId=&buildingId=&termId=` | Bearer + Credential | 查询指定日期与节次的空闲教室 |
-| `POST /api/v1/miniapp/bridge/session` | Origin 白名单 + 限流 | 创建微信小程序桥接中继房间 |
+| `POST /api/v1/miniapp/bridge/session` | Origin 白名单 | 创建微信小程序桥接中继房间 |
 | `DELETE /api/v1/miniapp/bridge/session` | `closeToken` | 关闭指定桥接房间（支持 query 或 JSON body） |
 
 ### 常见错误码
@@ -129,7 +129,7 @@ openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 2>/dev/null | base6
 | `401` | `INVALID_CAPTCHA` | 图形验证码错误或已过期 |
 | `428` | `CAPTCHA_REQUIRED` | 需要输入图形验证码（`data` 返回新验证码） |
 | `403` | `FORBIDDEN` / `INVALID_CLOSE_TOKEN` | `Origin` 不在允许列表中，或 `closeToken` 无效 |
-| `429` | `RATE_LIMITED` | 桥接会话创建触发限流 |
+| `429` | `RATE_LIMITED` | 上游教务系统或 `XiaoyuRepeater` 触发限流（30 秒内每秒重试后仍失败） |
 | `501` | `UNSUPPORTED_CAPABILITY` | 当前学校未开放该能力 |
 | `503` | `BRIDGE_NOT_CONFIGURED` | 小程序桥接环境变量未完整配置 |
 | `408` / `502` / `504` | `UPSTREAM_TIMEOUT` / `UPSTREAM_ERROR` / `BRIDGE_UPSTREAM_ERROR` | 上游教务系统或 `XiaoyuRepeater` 请求超时或异常 |

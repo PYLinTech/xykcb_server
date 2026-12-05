@@ -27,7 +27,7 @@ import (
 )
 
 const (
-	scheduleRequestInterval = 900 * time.Millisecond
+	scheduleRequestInterval = 800 * time.Millisecond
 	calendarBoundsTTL       = 6 * time.Hour
 	classroomFormMetaTTL    = 30 * time.Minute
 	currentTermTTL          = 15 * time.Minute
@@ -436,7 +436,7 @@ func (p *Provider) FetchSchedule(ctx context.Context, spec config.SchoolSpec, cl
 			lastSchedAt = time.Now()
 			if err != nil {
 				if fetchAll && len(targetTerms) > 1 {
-					if isUnauthorizedErr(err) {
+					if isUnauthorizedErr(err) || httpclient.IsRateLimitedError(err) {
 						return model.ScheduleResponse{}, err
 					}
 					continue
@@ -641,7 +641,7 @@ func (p *Provider) fetchSchedulePage(ctx context.Context, client *httpclient.Cli
 		return nil, nil, model.NewAPIError(http.StatusUnauthorized, "SESSION_EXPIRED", "Upstream school session expired", nil)
 	}
 	if bytes.Contains(res.Bytes, []byte("操作系统过于频繁")) {
-		return nil, nil, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Upstream school portal rate-limited the request", nil)
+		return nil, nil, model.NewAPIError(http.StatusTooManyRequests, "RATE_LIMITED", "Upstream school portal rate-limited the request", nil)
 	}
 	return res.Bytes, doc, nil
 }

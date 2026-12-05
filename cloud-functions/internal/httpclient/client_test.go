@@ -2,10 +2,15 @@ package httpclient
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"xykcb-server/internal/model"
 )
 
 func TestExportAndImportDualPathCookies(t *testing.T) {
@@ -91,6 +96,7 @@ func TestRedirectAndHeaderSemantics(t *testing.T) {
 }
 
 func TestCrossOriginRedirectBlockedAndRetrySemantics(t *testing.T) {
+	t.Cleanup(SetRateLimitRetryForTest(30*time.Millisecond, 5*time.Millisecond))
 	externalHit := false
 	extSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		externalHit = true
@@ -143,6 +149,11 @@ func TestCrossOriginRedirectBlockedAndRetrySemantics(t *testing.T) {
 	}
 	if _, err := cl.Get(context.Background(), "/rate-limit", nil); err == nil {
 		t.Fatal("expected 429 to return error")
+	} else {
+		var apiErr *model.APIError
+		if !errors.As(err, &apiErr) || apiErr.HTTPStatus != http.StatusTooManyRequests || apiErr.Code != "RATE_LIMITED" {
+			t.Fatalf("expected 429 RATE_LIMITED, got %v", err)
+		}
 	}
 	res, err := cl.Get(context.Background(), "/flaky-get", nil)
 	if err != nil || res.Text() != "recovered" || getAttempts != 2 {
@@ -181,4 +192,58 @@ func indexString(s, sub string) int {
 		}
 	}
 	return -1
+}
+
+func TestRateLimitRetryAndPortalMessage(t *testing.T) {
+	t.Cleanup(SetRateLimitRetryForTest(80*time.Millisecond, 10*time.Millisecond))
+
+	var http429Calls atomic.Int32
+	var portalBusyCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/recover-429":
+			if http429Calls.Add(1) <= 2 {
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			_, _ = w.Write([]byte("ok-429"))
+		case "/recover-portal":
+			if portalBusyCalls.Add(1) <= 2 {
+				_, _ = w.Write([]byte("<html><body>操作系统过于频繁，请稍后再试</body></html>"))
+				return
+			}
+			_, _ = w.Write([]byte("ok-portal"))
+		case "/always-portal":
+			_, _ = w.Write([]byte("操作系统过于频繁"))
+		}
+	}))
+	defer srv.Close()
+
+	cl, err := New(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := cl.PostForm(context.Background(), "/recover-429", nil, nil)
+	if err != nil || res.Text() != "ok-429" || http429Calls.Load() != 3 {
+		t.Fatalf("expected POST 429 to recover on 3rd attempt, res=%+v err=%v calls=%d", res, err, http429Calls.Load())
+	}
+
+	res2, err := cl.Get(context.Background(), "/recover-portal", nil)
+	if err != nil || res2.Text() != "ok-portal" || portalBusyCalls.Load() != 3 {
+		t.Fatalf("expected portal rate limit to recover on 3rd attempt, res=%+v err=%v calls=%d", res2, err, portalBusyCalls.Load())
+	}
+
+	_, err = cl.Get(context.Background(), "/always-portal", nil)
+	var apiErr *model.APIError
+	if !errors.As(err, &apiErr) || apiErr.HTTPStatus != http.StatusTooManyRequests || apiErr.Code != "RATE_LIMITED" {
+		t.Fatalf("expected persistent portal rate limit to return 429 RATE_LIMITED, got %v", err)
+	}
+
+	// WithNoRateLimitRetry should fail immediately without looping.
+	http429Calls.Store(0)
+	_, err = cl.Get(WithNoRateLimitRetry(context.Background()), "/recover-429", nil)
+	if !IsRateLimitedError(err) || http429Calls.Load() != 1 {
+		t.Fatalf("expected WithNoRateLimitRetry to make 1 call and return 429, err=%v calls=%d", err, http429Calls.Load())
+	}
 }

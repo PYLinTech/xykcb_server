@@ -10,7 +10,6 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -23,6 +22,7 @@ import (
 	"xykcb-server/internal/bridge"
 	"xykcb-server/internal/cache"
 	"xykcb-server/internal/config"
+	"xykcb-server/internal/httpclient"
 	"xykcb-server/internal/model"
 	"xykcb-server/internal/providers"
 	"xykcb-server/internal/providers/qzjsxsd"
@@ -30,7 +30,7 @@ import (
 )
 
 const (
-	maxRequestBodyBytes    = 1 << 20 // 1 MiB
+	maxRequestBodyBytes    = 4 << 20 // 4 MiB
 	minGzipBytes           = 1024
 	maxPooledBufferBytes   = 256 << 10
 	headerCredential       = "X-XYKCB-Credential"
@@ -62,7 +62,6 @@ type Dependencies struct {
 	Registry             *providers.Registry
 	Bridge               *bridge.Client
 	BridgeAllowedOrigins []string
-	BridgeRateLimitMax   int
 	Now                  func() time.Time
 }
 
@@ -188,7 +187,6 @@ func NewHandler(deps Dependencies) http.Handler {
 	s := &server{
 		deps:            deps,
 		reloginInFlight: make(map[string]*reloginCall),
-		bridgeHitsByIP:  make(map[string][]time.Time),
 		healthResp:      healthResp,
 		schoolsResp:     buildCachedStaticResponse(model.SchoolsResponse{Schools: schools}),
 		publicKeyResp:   buildCachedStaticResponse(deps.CredentialCipher.PublicKey()),
@@ -215,15 +213,12 @@ type reloginCall struct {
 }
 
 type server struct {
-	deps             Dependencies
-	reloginMu        sync.Mutex
-	reloginInFlight  map[string]*reloginCall
-	bridgeLimitMu    sync.Mutex
-	bridgeHitsByIP   map[string][]time.Time
-	bridgeGlobalHits []time.Time
-	healthResp       cachedStaticResponse
-	schoolsResp      cachedStaticResponse
-	publicKeyResp    cachedStaticResponse
+	deps            Dependencies
+	reloginMu       sync.Mutex
+	reloginInFlight map[string]*reloginCall
+	healthResp      cachedStaticResponse
+	schoolsResp     cachedStaticResponse
+	publicKeyResp   cachedStaticResponse
 }
 
 func wantsForceRefresh(r *http.Request) bool {
@@ -621,8 +616,8 @@ func (s *server) handleProfile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, err)
 		return
 	}
-	s.runWithAutoRelogin(w, r, authCtx, func(c auth.SessionClaims) (any, error) {
-		return authCtx.prov.FetchProfile(r.Context(), authCtx.spec, c)
+	s.runWithAutoRelogin(w, r, authCtx, func(callCtx context.Context, c auth.SessionClaims) (any, error) {
+		return authCtx.prov.FetchProfile(callCtx, authCtx.spec, c)
 	})
 }
 
@@ -636,8 +631,8 @@ func (s *server) handleTerms(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, err)
 		return
 	}
-	s.runWithAutoRelogin(w, r, authCtx, func(c auth.SessionClaims) (any, error) {
-		return authCtx.prov.FetchTerms(r.Context(), authCtx.spec, c)
+	s.runWithAutoRelogin(w, r, authCtx, func(callCtx context.Context, c auth.SessionClaims) (any, error) {
+		return authCtx.prov.FetchTerms(callCtx, authCtx.spec, c)
 	})
 }
 
@@ -661,8 +656,8 @@ func (s *server) handleSchedule(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, model.NewAPIError(http.StatusBadRequest, "BAD_REQUEST", "Invalid scope parameter; expected 'term' or 'all'", nil))
 		return
 	}
-	s.runWithAutoRelogin(w, r, authCtx, func(c auth.SessionClaims) (any, error) {
-		return authCtx.prov.FetchSchedule(r.Context(), authCtx.spec, c, termID, scope)
+	s.runWithAutoRelogin(w, r, authCtx, func(callCtx context.Context, c auth.SessionClaims) (any, error) {
+		return authCtx.prov.FetchSchedule(callCtx, authCtx.spec, c, termID, scope)
 	})
 }
 
@@ -686,8 +681,8 @@ func (s *server) handleGrades(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, model.NewAPIError(http.StatusBadRequest, "BAD_REQUEST", "Invalid mode parameter; expected 'all' or 'best'", nil))
 		return
 	}
-	s.runWithAutoRelogin(w, r, authCtx, func(c auth.SessionClaims) (any, error) {
-		return authCtx.prov.FetchGrades(r.Context(), authCtx.spec, c, termID, mode)
+	s.runWithAutoRelogin(w, r, authCtx, func(callCtx context.Context, c auth.SessionClaims) (any, error) {
+		return authCtx.prov.FetchGrades(callCtx, authCtx.spec, c, termID, mode)
 	})
 }
 
@@ -704,8 +699,8 @@ func (s *server) handleExams(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	termID := strings.TrimSpace(q.Get("termId"))
 	query := strings.TrimSpace(q.Get("q"))
-	s.runWithAutoRelogin(w, r, authCtx, func(c auth.SessionClaims) (any, error) {
-		return authCtx.prov.FetchExams(r.Context(), authCtx.spec, c, termID, query)
+	s.runWithAutoRelogin(w, r, authCtx, func(callCtx context.Context, c auth.SessionClaims) (any, error) {
+		return authCtx.prov.FetchExams(callCtx, authCtx.spec, c, termID, query)
 	})
 }
 
@@ -732,8 +727,8 @@ func (s *server) handleTrainingPlan(w http.ResponseWriter, r *http.Request) {
 	nature := strings.TrimSpace(q.Get("nature"))
 	attr := strings.TrimSpace(q.Get("attr"))
 	query := strings.TrimSpace(q.Get("q"))
-	s.runWithAutoRelogin(w, r, authCtx, func(c auth.SessionClaims) (any, error) {
-		return authCtx.prov.FetchTrainingPlan(r.Context(), authCtx.spec, c, source, termID, nature, attr, query)
+	s.runWithAutoRelogin(w, r, authCtx, func(callCtx context.Context, c auth.SessionClaims) (any, error) {
+		return authCtx.prov.FetchTrainingPlan(callCtx, authCtx.spec, c, source, termID, nature, attr, query)
 	})
 }
 
@@ -748,8 +743,8 @@ func (s *server) handleSocialGrades(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	query := strings.TrimSpace(r.URL.Query().Get("q"))
-	s.runWithAutoRelogin(w, r, authCtx, func(c auth.SessionClaims) (any, error) {
-		return authCtx.prov.FetchSocialGrades(r.Context(), authCtx.spec, c, query)
+	s.runWithAutoRelogin(w, r, authCtx, func(callCtx context.Context, c auth.SessionClaims) (any, error) {
+		return authCtx.prov.FetchSocialGrades(callCtx, authCtx.spec, c, query)
 	})
 }
 
@@ -764,8 +759,8 @@ func (s *server) handleTeachingProgress(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	termID := strings.TrimSpace(r.URL.Query().Get("termId"))
-	s.runWithAutoRelogin(w, r, authCtx, func(c auth.SessionClaims) (any, error) {
-		return authCtx.prov.FetchTeachingProgress(r.Context(), authCtx.spec, c, termID)
+	s.runWithAutoRelogin(w, r, authCtx, func(callCtx context.Context, c auth.SessionClaims) (any, error) {
+		return authCtx.prov.FetchTeachingProgress(callCtx, authCtx.spec, c, termID)
 	})
 }
 
@@ -779,8 +774,8 @@ func (s *server) handleAcademicWarnings(w http.ResponseWriter, r *http.Request) 
 		writeError(w, r, err)
 		return
 	}
-	s.runWithAutoRelogin(w, r, authCtx, func(c auth.SessionClaims) (any, error) {
-		return authCtx.prov.FetchAcademicWarnings(r.Context(), authCtx.spec, c)
+	s.runWithAutoRelogin(w, r, authCtx, func(callCtx context.Context, c auth.SessionClaims) (any, error) {
+		return authCtx.prov.FetchAcademicWarnings(callCtx, authCtx.spec, c)
 	})
 }
 
@@ -798,8 +793,8 @@ func (s *server) handleTextbooks(w http.ResponseWriter, r *http.Request) {
 	termID := strings.TrimSpace(q.Get("termId"))
 	query := strings.TrimSpace(q.Get("q"))
 	course := strings.TrimSpace(q.Get("course"))
-	s.runWithAutoRelogin(w, r, authCtx, func(c auth.SessionClaims) (any, error) {
-		return authCtx.prov.FetchTextbooks(r.Context(), authCtx.spec, c, termID, query, course)
+	s.runWithAutoRelogin(w, r, authCtx, func(callCtx context.Context, c auth.SessionClaims) (any, error) {
+		return authCtx.prov.FetchTextbooks(callCtx, authCtx.spec, c, termID, query, course)
 	})
 }
 
@@ -816,8 +811,8 @@ func (s *server) handleClassroomMeta(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	campusID := strings.TrimSpace(q.Get("campusId"))
 	termID := strings.TrimSpace(q.Get("termId"))
-	s.runWithAutoRelogin(w, r, authCtx, func(c auth.SessionClaims) (any, error) {
-		return authCtx.prov.FetchClassroomMeta(r.Context(), authCtx.spec, c, campusID, termID)
+	s.runWithAutoRelogin(w, r, authCtx, func(callCtx context.Context, c auth.SessionClaims) (any, error) {
+		return authCtx.prov.FetchClassroomMeta(callCtx, authCtx.spec, c, campusID, termID)
 	})
 }
 
@@ -852,8 +847,8 @@ func (s *server) handleIdleClassrooms(w http.ResponseWriter, r *http.Request) {
 	campusID := strings.TrimSpace(q.Get("campusId"))
 	buildingID := strings.TrimSpace(q.Get("buildingId"))
 	termID := strings.TrimSpace(q.Get("termId"))
-	s.runWithAutoRelogin(w, r, authCtx, func(c auth.SessionClaims) (any, error) {
-		return authCtx.prov.FetchIdleClassrooms(r.Context(), authCtx.spec, c, termID, date, startNode, endNode, campusID, buildingID)
+	s.runWithAutoRelogin(w, r, authCtx, func(callCtx context.Context, c auth.SessionClaims) (any, error) {
+		return authCtx.prov.FetchIdleClassrooms(callCtx, authCtx.spec, c, termID, date, startNode, endNode, campusID, buildingID)
 	})
 }
 
@@ -958,7 +953,7 @@ func (s *server) loginSingleFlight(
 				close(call.done)
 			}()
 
-			loginCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 25*time.Second)
+			loginCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
 			defer cancel()
 
 			newClaims, _, err := prov.Login(loginCtx, spec, model.LoginRequest{
@@ -1014,7 +1009,7 @@ func (s *server) runWithAutoRelogin(
 	w http.ResponseWriter,
 	r *http.Request,
 	ctx authSessionContext,
-	fn func(auth.SessionClaims) (any, error),
+	fn func(context.Context, auth.SessionClaims) (any, error),
 ) {
 	if !ctx.hasToken {
 		if ctx.spec.RequiresCaptcha {
@@ -1031,7 +1026,7 @@ func (s *server) runWithAutoRelogin(
 			return
 		}
 		emitSessionHeaders(w, res)
-		data, err := fn(res.claims)
+		data, err := fn(r.Context(), res.claims)
 		if err != nil {
 			writeError(w, r, err)
 			return
@@ -1040,14 +1035,20 @@ func (s *server) runWithAutoRelogin(
 		return
 	}
 
-	data, err := fn(ctx.claims)
+	data, err := fn(r.Context(), ctx.claims)
 	if err == nil {
 		writeOK(w, r, data)
 		return
 	}
-	if isSessionExpiredError(err) {
+	isExpired := isSessionExpiredError(err)
+	isRateLimited := httpclient.IsRateLimitedError(err)
+	if isExpired || isRateLimited {
 		if ctx.spec.RequiresCaptcha {
-			s.writeCaptchaRequiredOrSessionExpired(w, r, ctx.spec, ctx.prov)
+			if isExpired {
+				s.writeCaptchaRequiredOrSessionExpired(w, r, ctx.spec, ctx.prov)
+				return
+			}
+			writeError(w, r, err)
 			return
 		}
 		password, decErr := s.deps.CredentialCipher.Decrypt(ctx.rawCred, ctx.claims.School, ctx.claims.Account)
@@ -1069,7 +1070,11 @@ func (s *server) runWithAutoRelogin(
 			return
 		}
 		emitSessionHeaders(w, res)
-		retryData, retryErr := fn(res.claims)
+		retryCtx := r.Context()
+		if isRateLimited {
+			retryCtx = httpclient.WithNoRateLimitRetry(retryCtx)
+		}
+		retryData, retryErr := fn(retryCtx, res.claims)
 		if retryErr != nil {
 			writeError(w, r, retryErr)
 			return
@@ -1207,83 +1212,6 @@ func (s *server) setBridgeCORSHeaders(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func extractClientIP(r *http.Request) string {
-	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		first, _, _ := strings.Cut(xff, ",")
-		if ip := strings.TrimSpace(first); ip != "" {
-			return ip
-		}
-	}
-	if xrip := strings.TrimSpace(r.Header.Get("X-Real-IP")); xrip != "" {
-		return xrip
-	}
-	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
-	if err == nil && host != "" {
-		return host
-	}
-	if r.RemoteAddr != "" {
-		return strings.TrimSpace(r.RemoteAddr)
-	}
-	return "unknown"
-}
-
-func (s *server) allowBridgeCreate(r *http.Request) bool {
-	now := time.Now()
-	if s.deps.Now != nil {
-		now = s.deps.Now()
-	}
-	perIPMax := s.deps.BridgeRateLimitMax
-	if perIPMax <= 0 {
-		perIPMax = 15
-	}
-	const (
-		ipWindow     = 5 * time.Minute
-		globalWindow = time.Minute
-		globalMax    = 60
-	)
-	ip := extractClientIP(r)
-	ipCutoff := now.Add(-ipWindow)
-	globalCutoff := now.Add(-globalWindow)
-
-	s.bridgeLimitMu.Lock()
-	defer s.bridgeLimitMu.Unlock()
-
-	filteredGlobal := s.bridgeGlobalHits[:0]
-	for _, ts := range s.bridgeGlobalHits {
-		if ts.After(globalCutoff) {
-			filteredGlobal = append(filteredGlobal, ts)
-		}
-	}
-	s.bridgeGlobalHits = filteredGlobal
-	if len(s.bridgeGlobalHits) >= globalMax {
-		return false
-	}
-
-	hits := s.bridgeHitsByIP[ip]
-	filteredIP := hits[:0]
-	for _, ts := range hits {
-		if ts.After(ipCutoff) {
-			filteredIP = append(filteredIP, ts)
-		}
-	}
-	if len(filteredIP) >= perIPMax {
-		s.bridgeHitsByIP[ip] = filteredIP
-		return false
-	}
-	filteredIP = append(filteredIP, now)
-	s.bridgeHitsByIP[ip] = filteredIP
-	s.bridgeGlobalHits = append(s.bridgeGlobalHits, now)
-
-	if len(s.bridgeHitsByIP) > 256 {
-		for k, list := range s.bridgeHitsByIP {
-			if len(list) == 0 || !list[len(list)-1].After(ipCutoff) {
-				delete(s.bridgeHitsByIP, k)
-			}
-		}
-	}
-	return true
-}
-
 const bridgeNotConfiguredMsg = "Mini program file bridge requires XYKCB_REPEATER_URL, XYKCB_REPEATER_API_KEY, XYKCB_REPEATER_PUBLIC_WS_URL, and XYKCB_BRIDGE_ALLOWED_ORIGINS"
 
 func (s *server) isBridgeConfigured() bool {
@@ -1297,10 +1225,6 @@ func (s *server) handleMiniappBridgeCreate(w http.ResponseWriter, r *http.Reques
 	}
 	if !s.isBridgeCallerAuthorized(r) {
 		writeError(w, r, model.NewAPIError(http.StatusForbidden, "FORBIDDEN", "Origin is not allowed to create bridge sessions", nil))
-		return
-	}
-	if !s.allowBridgeCreate(r) {
-		writeError(w, r, model.NewAPIError(http.StatusTooManyRequests, "RATE_LIMITED", "Too many bridge session requests; please try again later", nil))
 		return
 	}
 	sess, err := s.deps.Bridge.CreateSession(r.Context())
@@ -1326,7 +1250,7 @@ func (s *server) handleMiniappBridgeDelete(w http.ResponseWriter, r *http.Reques
 		req.CloseToken = strings.TrimSpace(q.Get("closeToken"))
 	}
 	if (req.RoomID == "" || req.CloseToken == "") && r.Body != nil {
-		r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 		var bodyReq struct {
 			RoomID     string `json:"roomId"`
 			CloseToken string `json:"closeToken"`

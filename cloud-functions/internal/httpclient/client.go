@@ -19,11 +19,54 @@ import (
 
 const (
 	defaultTimeout = 25 * time.Second
-	maxBodyBytes   = 8 * 1024 * 1024
+	maxBodyBytes   = 32 * 1024 * 1024
 	maxRedirects   = 6
 	retryBackoff   = 150 * time.Millisecond
 	userAgent      = "Mozilla/5.0 (compatible; xykcb-server/1.0)"
 )
+
+var (
+	rateLimitRetryWindow   = 30 * time.Second
+	rateLimitRetryInterval = 1 * time.Second
+)
+
+type noRateLimitRetryCtxKey struct{}
+
+// WithNoRateLimitRetry disables the 30s rate-limit retry loop for ctx (e.g., final post-relogin probe).
+func WithNoRateLimitRetry(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, noRateLimitRetryCtxKey{}, true)
+}
+
+func isNoRateLimitRetry(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(noRateLimitRetryCtxKey{}).(bool)
+	return v
+}
+
+// SetRateLimitRetryForTest overrides the 429 retry window/interval and returns a restore callback.
+func SetRateLimitRetryForTest(window, interval time.Duration) func() {
+	prevWin, prevInt := rateLimitRetryWindow, rateLimitRetryInterval
+	rateLimitRetryWindow = window
+	rateLimitRetryInterval = interval
+	return func() {
+		rateLimitRetryWindow = prevWin
+		rateLimitRetryInterval = prevInt
+	}
+}
+
+// IsRateLimitedError reports whether err represents an upstream or portal rate-limit error.
+func IsRateLimitedError(err error) bool {
+	var apiErr *model.APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	return apiErr.HTTPStatus == http.StatusTooManyRequests || apiErr.Code == "RATE_LIMITED"
+}
 
 var sharedTransport = &http.Transport{
 	Proxy:                 http.ProxyFromEnvironment,
@@ -305,27 +348,56 @@ func (c *Client) Do(ctx context.Context, method, path string, body []byte, conte
 		maxTries = 2
 	}
 
-	var lastErr error
-	for attempt := 0; attempt < maxTries; attempt++ {
-		if attempt > 0 {
-			timer := time.NewTimer(retryBackoff)
+	attempt := 0
+	var rateLimitStart time.Time
+	for {
+		res, retryable, err := c.doOnce(ctx, method, targetURL, body, contentType, headers)
+		if err == nil {
+			return res, nil
+		}
+		if ctx.Err() != nil {
+			return Response{}, err
+		}
+		if IsRateLimitedError(err) {
+			if isNoRateLimitRetry(ctx) {
+				return Response{}, err
+			}
+			if rateLimitStart.IsZero() {
+				rateLimitStart = time.Now()
+			}
+			remaining := rateLimitRetryWindow - time.Since(rateLimitStart)
+			if remaining <= 0 {
+				return Response{}, err
+			}
+			wait := rateLimitRetryInterval
+			if wait <= 0 {
+				wait = time.Millisecond
+			}
+			if wait > remaining {
+				wait = remaining
+			}
+			timer := time.NewTimer(wait)
 			select {
 			case <-ctx.Done():
 				timer.Stop()
 				return Response{}, classifyNetError(ctx.Err())
 			case <-timer.C:
 			}
+			continue
 		}
-		res, retryable, err := c.doOnce(ctx, method, targetURL, body, contentType, headers)
-		if err == nil {
-			return res, nil
+
+		attempt++
+		if !retryable || attempt >= maxTries {
+			return Response{}, err
 		}
-		lastErr = err
-		if !retryable || ctx.Err() != nil {
-			break
+		timer := time.NewTimer(retryBackoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return Response{}, classifyNetError(ctx.Err())
+		case <-timer.C:
 		}
 	}
-	return Response{}, lastErr
 }
 
 func (c *Client) doOnce(ctx context.Context, method, startURL string, body []byte, contentType string, headers map[string]string) (Response, bool, error) {
@@ -407,12 +479,12 @@ func (c *Client) doOnce(ctx context.Context, method, startURL string, body []byt
 
 		if resp.ContentLength > maxBodyBytes {
 			_ = resp.Body.Close()
-			return Response{}, false, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Upstream response exceeded 8 MiB limit", nil)
+			return Response{}, false, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Upstream response exceeded 32 MiB limit", nil)
 		}
 		if resp.StatusCode == http.StatusTooManyRequests {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
-			return Response{}, false, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Upstream rate-limited the request", nil)
+			return Response{}, true, model.NewAPIError(http.StatusTooManyRequests, "RATE_LIMITED", "Upstream rate-limited the request", nil)
 		}
 		if resp.StatusCode >= 500 {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -440,7 +512,10 @@ func (c *Client) doOnce(ctx context.Context, method, startURL string, body []byt
 			return Response{}, !errors.Is(readErr, context.Canceled), classifyNetError(readErr)
 		}
 		if len(raw) > maxBodyBytes {
-			return Response{}, false, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Upstream response exceeded 8 MiB limit", nil)
+			return Response{}, false, model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Upstream response exceeded 32 MiB limit", nil)
+		}
+		if bytes.Contains(raw, []byte("操作系统过于频繁")) {
+			return Response{}, true, model.NewAPIError(http.StatusTooManyRequests, "RATE_LIMITED", "Upstream school portal rate-limited the request", nil)
 		}
 		return Response{
 			Status:      resp.StatusCode,

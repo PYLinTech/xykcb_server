@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"xykcb-server/internal/model"
 )
@@ -186,5 +187,62 @@ func TestLoadConfigFromEnvDoesNotDerivePublicWSURL(t *testing.T) {
 	}
 	if !NewClient(cfgWithWS).Enabled() {
 		t.Fatalf("expected client with explicit PublicWSURL to be enabled")
+	}
+}
+
+func TestCreateSessionRetriesRateLimit(t *testing.T) {
+	t.Cleanup(SetRateLimitRetryForTest(80*time.Millisecond, 10*time.Millisecond))
+
+	var calls atomic.Int32
+	repeater := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/rooms" {
+			n := calls.Add(1)
+			if n <= 2 {
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"protocol": 1,
+				"room":     map[string]any{"id": "r_retry_ok", "idle_ttl_seconds": 300},
+				"ws_path":  "/v1/rooms/r_retry_ok/ws",
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer repeater.Close()
+
+	client := NewClient(Config{
+		RepeaterURL: repeater.URL,
+		APIKey:      "xr_test_secret_key",
+		PublicWSURL: "wss://relay.example.com",
+		CloseSecret: []byte("close-secret-123456"),
+	})
+
+	sess, err := client.CreateSession(context.Background())
+	if err != nil {
+		t.Fatalf("expected CreateSession to recover after 429 retries, got %v", err)
+	}
+	if sess.RoomID != "r_retry_ok" || calls.Load() != 3 {
+		t.Fatalf("unexpected recovery result: sess=%+v calls=%d", sess, calls.Load())
+	}
+
+	// Persistent 429 returns 429 RATE_LIMITED after window expires.
+	alwaysBusy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer alwaysBusy.Close()
+
+	busyClient := NewClient(Config{
+		RepeaterURL: alwaysBusy.URL,
+		APIKey:      "xr_test_secret_key",
+		PublicWSURL: "wss://relay.example.com",
+		CloseSecret: []byte("close-secret-123456"),
+	})
+	_, err = busyClient.CreateSession(context.Background())
+	var apiErr *model.APIError
+	if !errors.As(err, &apiErr) || apiErr.HTTPStatus != http.StatusTooManyRequests || apiErr.Code != "RATE_LIMITED" {
+		t.Fatalf("expected 429 RATE_LIMITED after retry window, got %v", err)
 	}
 }

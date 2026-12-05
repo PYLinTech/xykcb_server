@@ -60,7 +60,7 @@ func checkPageOK(res httpclient.Response, doc *html.Node) error {
 		return model.NewAPIError(http.StatusNotImplemented, "UNSUPPORTED_CAPABILITY", "This feature is not accessible on the school portal", nil)
 	}
 	if bytes.Contains(raw, []byte("操作系统过于频繁")) {
-		return model.NewAPIError(http.StatusBadGateway, "UPSTREAM_ERROR", "Upstream school portal rate-limited the request", nil)
+		return model.NewAPIError(http.StatusTooManyRequests, "RATE_LIMITED", "Upstream school portal rate-limited the request", nil)
 	}
 	return nil
 }

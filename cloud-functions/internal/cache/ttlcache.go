@@ -14,7 +14,7 @@ import (
 
 const (
 	defaultMaxEntries = 256
-	defaultFetchWait  = 25 * time.Second
+	defaultFetchWait  = 45 * time.Second
 )
 
 var shanghaiLoc = time.FixedZone("Asia/Shanghai", 8*3600)

@@ -27,6 +27,7 @@ import (
 	"xykcb-server/internal/auth"
 	"xykcb-server/internal/bridge"
 	"xykcb-server/internal/config"
+	"xykcb-server/internal/httpclient"
 	"xykcb-server/internal/model"
 	"xykcb-server/internal/providers"
 	"xykcb-server/internal/providers/qzjsxsd"
@@ -2544,7 +2545,7 @@ func TestMiniappBridgeSessionHandler(t *testing.T) {
 		t.Fatalf("expected 200 and 1 delete, got %d deleted=%d body=%s", rrDel.Code, deleted.Load(), rrDel.Body.String())
 	}
 
-	// 3. Origin restriction and per-IP rate limiting on POST /api/v1/miniapp/bridge/session.
+	// 3. Origin restriction without local bridge rate limiting on POST /api/v1/miniapp/bridge/session.
 	protected := api.NewHandler(api.Dependencies{
 		CredentialCipher: credCipher,
 		Bridge: bridge.NewClient(bridge.Config{
@@ -2554,7 +2555,6 @@ func TestMiniappBridgeSessionHandler(t *testing.T) {
 			CloseSecret: []byte("handler-secret"),
 		}),
 		BridgeAllowedOrigins: []string{"https://xykcb.pylin.cn", "http://localhost"},
-		BridgeRateLimitMax:   2,
 	})
 	// Missing Origin/Referer -> 403
 	rrNoOrigin := doJSONReq(t, protected, http.MethodPost, "/api/v1/miniapp/bridge/session", "", nil)
@@ -2569,19 +2569,94 @@ func TestMiniappBridgeSessionHandler(t *testing.T) {
 	if rrEvil.Code != http.StatusForbidden || rrEvil.Header().Get("Access-Control-Allow-Origin") != "" {
 		t.Fatalf("expected 403 and empty ACAO for evil origin, got %d acao=%q", rrEvil.Code, rrEvil.Header().Get("Access-Control-Allow-Origin"))
 	}
-	// Allowed Origin (up to limit=2, 3rd hits 429)
-	for i := 1; i <= 3; i++ {
+	// Allowed Origin succeeds repeatedly without local IP/global rate limiting
+	for i := 1; i <= 20; i++ {
 		reqOK := httptest.NewRequest(http.MethodPost, "/api/v1/miniapp/bridge/session", nil)
 		reqOK.Header.Set("Origin", "https://xykcb.pylin.cn")
 		reqOK.RemoteAddr = "203.0.113.10:12345"
 		rrOK := httptest.NewRecorder()
 		protected.ServeHTTP(rrOK, reqOK)
-		if i <= 2 {
-			if rrOK.Code != http.StatusOK || rrOK.Header().Get("Access-Control-Allow-Origin") != "https://xykcb.pylin.cn" {
-				t.Fatalf("attempt %d expected 200 with reflected ACAO, got %d acao=%q", i, rrOK.Code, rrOK.Header().Get("Access-Control-Allow-Origin"))
-			}
-		} else if rrOK.Code != http.StatusTooManyRequests || !strings.Contains(rrOK.Body.String(), "RATE_LIMITED") {
-			t.Fatalf("attempt %d expected 429 RATE_LIMITED, got %d %s", i, rrOK.Code, rrOK.Body.String())
+		if rrOK.Code != http.StatusOK || rrOK.Header().Get("Access-Control-Allow-Origin") != "https://xykcb.pylin.cn" {
+			t.Fatalf("attempt %d expected 200 with reflected ACAO, got %d acao=%q body=%s", i, rrOK.Code, rrOK.Header().Get("Access-Control-Allow-Origin"), rrOK.Body.String())
 		}
+	}
+}
+
+func TestAutoReloginOnRateLimitAndPersistent429(t *testing.T) {
+	t.Cleanup(httpclient.SetRateLimitRetryForTest(30*time.Millisecond, 5*time.Millisecond))
+
+	var mode atomic.Int32 // 0=normal, 1=rate-limit old cookie only, 2=rate-limit all
+	var cookieSeq atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/Logon.do":
+			if r.URL.Query().Get("method") == "logon" && r.URL.Query().Get("flag") == "sess" {
+				_, _ = w.Write([]byte("ABCDEFGHIJKLMNOPQRST#11111111111111111111"))
+				return
+			}
+			id := cookieSeq.Add(1)
+			http.SetCookie(w, &http.Cookie{Name: "JSESSIONID", Value: "SESS-" + string(rune('A'+id-1)), Path: "/"})
+			http.Redirect(w, r, "/jsxsd/framework/xsMain.htmlx", http.StatusFound)
+		case "/jsxsd/framework/xsMain.htmlx":
+			_, _ = w.Write([]byte("<html><title>学生个人中心</title></html>"))
+		case "/jsxsd/grxx/xsxx":
+			ck := r.Header.Get("Cookie")
+			curMode := mode.Load()
+			if curMode == 2 || (curMode == 1 && strings.Contains(ck, "SESS-A")) {
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			_, _ = w.Write([]byte(`<html><table id="xjkpTable"><tr><td>姓名：李四</td><td>学号：202401</td></tr></table></html>`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	codec := auth.NewCodec("rate-limit-relogin-secret")
+	credCipher := newTestCredentialCipher(t)
+	h := api.NewHandler(api.Dependencies{
+		Codec:            codec,
+		CredentialCipher: credCipher,
+		LookupSchool: func(id string) (config.SchoolSpec, bool) {
+			if id != "hynu" {
+				return config.SchoolSpec{}, false
+			}
+			spec, _ := config.Lookup("hynu")
+			spec.BaseURL = srv.URL
+			return spec, true
+		},
+		ListSchools: config.ListSummaries,
+		Registry: providers.NewRegistry(map[config.DriverType]providers.Provider{
+			config.DriverQZJXSXD: qzjsxsd.New(codec),
+		}),
+	})
+
+	cred := encryptTestCred(t, h, "hynu", "202401", "pw123")
+	loginRR := doJSONReq(t, h, http.MethodPost, "/api/v1/auth/login", "", model.LoginRequest{
+		EncryptedCredential: cred,
+	})
+	if loginRR.Code != http.StatusOK {
+		t.Fatalf("login failed: %d %s", loginRR.Code, loginRR.Body.String())
+	}
+	var loginEnv struct{ Data model.LoginResponse }
+	_ = json.Unmarshal(loginRR.Body.Bytes(), &loginEnv)
+	tok := loginEnv.Data.SessionToken
+
+	// Old session hits 429 -> auto-relogin obtains SESS-B -> succeeds with refreshed session header.
+	mode.Store(1)
+	rrRelogin := doAuthReq(t, h, http.MethodGet, "/api/v1/me", tok, cred, nil)
+	if rrRelogin.Code != http.StatusOK || !strings.Contains(rrRelogin.Body.String(), `"name":"李四"`) {
+		t.Fatalf("expected auto-relogin recovery on rate-limited session, got %d %s", rrRelogin.Code, rrRelogin.Body.String())
+	}
+	if rrRelogin.Header().Get("X-XYKCB-Session-Token") == "" {
+		t.Fatal("expected refreshed X-XYKCB-Session-Token header after rate-limit relogin")
+	}
+
+	// Persistent 429 even after auto-relogin -> returns 429 RATE_LIMITED.
+	mode.Store(2)
+	rr429 := doAuthReq(t, h, http.MethodGet, "/api/v1/me", tok, cred, nil)
+	if rr429.Code != http.StatusTooManyRequests || !strings.Contains(rr429.Body.String(), "RATE_LIMITED") {
+		t.Fatalf("expected 429 RATE_LIMITED when still rate-limited after relogin, got %d %s", rr429.Code, rr429.Body.String())
 	}
 }
