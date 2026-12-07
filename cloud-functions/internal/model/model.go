@@ -15,6 +15,7 @@ type SchoolSummary struct {
 	RequiresCaptcha bool              `json:"requiresCaptcha"`
 	Capabilities    []string          `json:"capabilities"`
 	DefaultTimeMode string            `json:"defaultTimeMode,omitempty"`
+	WeekStartDay    int               `json:"weekStartDay,omitempty"`
 }
 
 // SchoolsResponse wraps the list of supported schools.
@@ -98,6 +99,7 @@ type TermConfig struct {
 	TermID            string     `json:"termId"`
 	Name              string     `json:"name,omitempty"`
 	StartDate         string     `json:"startDate,omitempty"`
+	WeekStartDay      int        `json:"weekStartDay,omitempty"`
 	CurrentWeek       int        `json:"currentWeek,omitempty"`
 	TotalWeeks        int        `json:"totalWeeks"`
 	TimeSlots         []TimeSlot `json:"timeSlots"`
@@ -288,9 +290,10 @@ type NamedOption struct {
 type ClassroomMetaResponse struct {
 	TermID    string        `json:"termId,omitempty"`
 	CampusID  string        `json:"campusId,omitempty"`
-	StartDate string        `json:"startDate,omitempty"`
-	EndDate   string        `json:"endDate,omitempty"`
-	Campuses  []NamedOption `json:"campuses"`
+	StartDate    string        `json:"startDate,omitempty"`
+	EndDate      string        `json:"endDate,omitempty"`
+	WeekStartDay int           `json:"weekStartDay,omitempty"`
+	Campuses     []NamedOption `json:"campuses"`
 	Buildings []NamedOption `json:"buildings"`
 	TimeSlots []TimeSlot    `json:"timeSlots"`
 }

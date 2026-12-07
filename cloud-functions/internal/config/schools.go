@@ -243,6 +243,14 @@ func (s SchoolSpec) TermRegex() *regexp.Regexp {
 	return nil
 }
 
+// WeekStartDay returns 7 when the school defaults to Sunday-first weeks, or 0 for Monday-first.
+func (s SchoolSpec) WeekStartDay() int {
+	if s.DefaultSunday0 {
+		return 7
+	}
+	return 0
+}
+
 // Lookup returns a school specification by canonical ID.
 func Lookup(id string) (SchoolSpec, bool) {
 	spec, ok := registry[strings.ToLower(strings.TrimSpace(id))]
@@ -265,6 +273,7 @@ func ListSummaries() []model.SchoolSummary {
 			LoginType:       spec.LoginType,
 			RequiresCaptcha: spec.RequiresCaptcha,
 			Capabilities:    caps,
+			WeekStartDay:    spec.WeekStartDay(),
 		})
 	}
 	return out

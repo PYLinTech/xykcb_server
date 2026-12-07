@@ -901,7 +901,7 @@ func TestHYNUAndUSCEndToEnd(t *testing.T) {
 	if len(hynuSchedEnv.Data.UnscheduledCourses) != 1 || hynuSchedEnv.Data.UnscheduledCourses[0].Name != "色彩风景写生" {
 		t.Fatalf("expected 1 unscheduled course on HYNU, got %+v", hynuSchedEnv.Data.UnscheduledCourses)
 	}
-	if len(hynuSchedEnv.Data.Terms) != 1 || hynuSchedEnv.Data.Terms[0].StartDate != "2026-09-07" || hynuSchedEnv.Data.Terms[0].CurrentWeek != 13 || len(hynuSchedEnv.Data.Terms[0].TimeSlots) != 12 {
+	if len(hynuSchedEnv.Data.Terms) != 1 || hynuSchedEnv.Data.Terms[0].StartDate != "2026-09-07" || hynuSchedEnv.Data.Terms[0].WeekStartDay != 0 || hynuSchedEnv.Data.Terms[0].CurrentWeek != 13 || len(hynuSchedEnv.Data.Terms[0].TimeSlots) != 12 {
 		t.Fatalf("unexpected HYNU term metadata: %+v", hynuSchedEnv.Data.Terms)
 	}
 
@@ -1052,8 +1052,8 @@ func TestHYNUAndUSCEndToEnd(t *testing.T) {
 	if len(uscSchedEnv.Data.UnscheduledCourses) != 1 || uscSchedEnv.Data.UnscheduledCourses[0].Name != "形势与政策（3）" {
 		t.Fatalf("expected 1 unscheduled remark course on USC, got %+v", uscSchedEnv.Data.UnscheduledCourses)
 	}
-	if len(uscSchedEnv.Data.Terms) != 1 || uscSchedEnv.Data.Terms[0].CurrentWeek != 12 {
-		t.Fatalf("expected USC currentWeek 12 from main_index_loadkb.jsp fallback, got %+v", uscSchedEnv.Data.Terms)
+	if len(uscSchedEnv.Data.Terms) != 1 || uscSchedEnv.Data.Terms[0].StartDate != "2026-09-06" || uscSchedEnv.Data.Terms[0].CurrentWeek != 12 || uscSchedEnv.Data.Terms[0].WeekStartDay != 7 {
+		t.Fatalf("expected USC startDate 2026-09-06, currentWeek 12 and weekStartDay 7 from main_index_loadkb.jsp fallback, got %+v", uscSchedEnv.Data.Terms)
 	}
 
 	// Verify all full USC capabilities
@@ -1106,7 +1106,7 @@ func TestHYNUAndUSCEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected USC textbooks response: %d %s", uscBooks.Code, uscBooks.Body.String())
 	}
 	uscMeta := doAuthReq(t, h, http.MethodGet, "/api/v1/classrooms/meta?campusId=2", uscTok, uscCred, nil)
-	if uscMeta.Code != http.StatusOK || !strings.Contains(uscMeta.Body.String(), `"name":"雨母楼"`) || !strings.Contains(uscMeta.Body.String(), `"endDate":"2027-01-16"`) {
+	if uscMeta.Code != http.StatusOK || !strings.Contains(uscMeta.Body.String(), `"name":"雨母楼"`) || !strings.Contains(uscMeta.Body.String(), `"startDate":"2026-09-06"`) || !strings.Contains(uscMeta.Body.String(), `"endDate":"2027-01-16"`) || !strings.Contains(uscMeta.Body.String(), `"weekStartDay":7`) {
 		t.Fatalf("unexpected USC classrooms/meta response: %d %s", uscMeta.Code, uscMeta.Body.String())
 	}
 	uscIdle := doAuthReq(t, h, http.MethodGet, "/api/v1/classrooms/idle?date=2026-09-07&startNode=1&endNode=2&campusId=2&buildingId=16", uscTok, uscCred, nil)
@@ -1395,6 +1395,16 @@ func TestRouterMiddlewareAndEdgeCases(t *testing.T) {
 	schoolsRR := doJSONReq(t, h, http.MethodGet, "/api/v1/schools", "", nil)
 	if schoolsRR.Code != http.StatusOK || !strings.Contains(schoolsRR.Body.String(), `"requiresCaptcha":true`) {
 		t.Fatalf("unexpected /api/v1/schools: %d %s", schoolsRR.Code, schoolsRR.Body.String())
+	}
+	var schoolsEnv struct{ Data model.SchoolsResponse }
+	_ = json.Unmarshal(schoolsRR.Body.Bytes(), &schoolsEnv)
+	for _, s := range schoolsEnv.Data.Schools {
+		if s.ID == "usc" && s.WeekStartDay != 7 {
+			t.Fatalf("expected usc weekStartDay 7 in /api/v1/schools, got %+v", s)
+		}
+		if (s.ID == "hnit" || s.ID == "hynu") && s.WeekStartDay != 0 {
+			t.Fatalf("expected %s weekStartDay omitted (0) in /api/v1/schools, got %+v", s.ID, s)
+		}
 	}
 
 	// Wrong method -> 405

@@ -1516,11 +1516,12 @@ func (p *Provider) FetchClassroomMeta(ctx context.Context, spec config.SchoolSpe
 	}
 
 	return model.ClassroomMetaResponse{
-		TermID:    targetTerm,
-		CampusID:  targetCampus,
-		StartDate: startDate,
-		EndDate:   endDate,
-		Campuses:  nonNilNamed(campuses),
+		TermID:       targetTerm,
+		CampusID:     targetCampus,
+		StartDate:    normalizeTermStartDate(startDate, spec.DefaultSunday0),
+		EndDate:      endDate,
+		WeekStartDay: spec.WeekStartDay(),
+		Campuses:     nonNilNamed(campuses),
 		Buildings: nonNilNamed(buildings),
 		TimeSlots: append([]model.TimeSlot(nil), spec.TimeSlots...),
 	}, nil

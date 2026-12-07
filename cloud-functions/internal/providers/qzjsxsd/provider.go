@@ -508,7 +508,8 @@ func (p *Provider) FetchSchedule(ctx context.Context, spec config.SchoolSpec, cl
 		termConfigs = append(termConfigs, model.TermConfig{
 			TermID:            tid,
 			Name:              firstNonEmpty(termNames[tid], tid),
-			StartDate:         startDate,
+			StartDate:         normalizeTermStartDate(startDate, spec.DefaultSunday0),
+			WeekStartDay:      spec.WeekStartDay(),
 			CurrentWeek:       currentWeek,
 			TotalWeeks:        parser.MaxWeek(courses, baseWeeks),
 			TimeSlots:         slots,
@@ -553,6 +554,20 @@ func applySlotClockTimes(courses []model.CourseItem, slots []model.TimeSlot) {
 	}
 }
 
+func normalizeTermStartDate(startStr string, sundayFirst bool) string {
+	if !sundayFirst || startStr == "" {
+		return startStr
+	}
+	dt, err := time.Parse("2006-01-02", startStr)
+	if err != nil {
+		return startStr
+	}
+	if dt.Weekday() == time.Monday {
+		return dt.AddDate(0, 0, -1).Format("2006-01-02")
+	}
+	return startStr
+}
+
 func weekOfDateInTerm(targetDate time.Time, startStr, endStr string, totalWeeks int, sundayFirst bool) (int, bool) {
 	if startStr == "" {
 		return 0, false
@@ -562,7 +577,7 @@ func weekOfDateInTerm(targetDate time.Time, startStr, endStr string, totalWeeks 
 		return 0, false
 	}
 	origin := startDT
-	if sundayFirst {
+	if sundayFirst && startDT.Weekday() == time.Monday {
 		origin = startDT.AddDate(0, 0, -1)
 	}
 	var endDT time.Time
